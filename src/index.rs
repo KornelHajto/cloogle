@@ -29,6 +29,7 @@ use tantivy::{
     TantivyError, Term,
 };
 
+use crate::archive;
 use crate::history;
 use crate::snippet::{self, Match};
 use crate::time;
@@ -75,6 +76,8 @@ struct Fields {
 }
 
 const HISTORY: &str = "history";
+/// The `source` of a turn kept after its transcript was deleted: see `archive`.
+const ARCHIVED: &str = "archived";
 
 fn schema() -> (Schema, Fields) {
     let ident = TextOptions::default()
@@ -108,6 +111,12 @@ struct Manifest {
     files: HashMap<String, (u64, u64)>,
     #[serde(default)]
     history: HistoryState,
+    /// archived session file -> (mtime in ns, size), like `files`.
+    #[serde(default)]
+    archive: HashMap<String, (u64, u64)>,
+    /// Sessions the user asked to forget: their prompts are not taken from the history either.
+    #[serde(default)]
+    forgotten: Vec<String>,
 }
 
 /// What was indexed from the prompt history.
@@ -126,6 +135,9 @@ pub struct Store {
     f: Fields,
     manifest_path: PathBuf,
     manifest: Manifest,
+    archive_dir: PathBuf,
+    /// Keep the turns of a transcript that is deleted.
+    archive: bool,
 }
 
 /// What to search for besides the query words.
@@ -167,6 +179,8 @@ pub struct Hit {
     pub score: f32,
     /// Only the prompt survives: the session's transcript was deleted.
     pub prompt_only: bool,
+    /// The transcript was deleted, and this is the copy cloogle kept.
+    pub archived: bool,
     pub cwd: String,
     pub title: String,
     pub ts: String,
@@ -177,6 +191,7 @@ pub struct Hit {
 pub struct TurnDoc {
     pub turn: u64,
     pub prompt_only: bool,
+    pub archived: bool,
     pub cwd: String,
     pub title: String,
     pub ts: String,
@@ -185,8 +200,9 @@ pub struct TurnDoc {
 
 impl Store {
     /// Opens the index in `cache`, starting over when `rebuild` is set or the index was made
-    /// by another version of cloogle.
-    pub fn open(cache: &Path, rebuild: bool) -> Result<Store> {
+    /// by another version of cloogle. With `archive`, the turns of transcripts that are
+    /// deleted are kept (see `archive`), also those the index to start over from still has.
+    pub fn open(cache: &Path, rebuild: bool, archive: bool) -> Result<Store> {
         private_dir(cache)?;
         let manifest_path = cache.join("manifest.json");
         let index_dir = cache.join("index");
@@ -194,11 +210,26 @@ impl Store {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let archive_dir = cache.join("archive");
         if rebuild || manifest.version != VERSION {
             if index_dir.exists() {
+                // The old index may be the only place left with the turns of transcripts deleted
+                // since the last run: save them before it goes. It is closed again before the
+                // directory is removed, which Windows needs.
+                let gone: Vec<&str> =
+                    manifest.files.keys().map(String::as_str).filter(|p| !Path::new(p).exists()).collect();
+                if archive && !gone.is_empty() {
+                    let saved = Index::open_in_dir(&index_dir)
+                        .map_err(Into::into)
+                        .and_then(|old| archive::save(&old, gone.iter().copied(), &archive_dir));
+                    if let Err(e) = saved {
+                        eprintln!("cloogle: could not keep {} deleted session(s) from the old index: {e}", gone.len());
+                    }
+                }
                 fs::remove_dir_all(&index_dir)?;
             }
-            manifest = Manifest { version: VERSION, ..Manifest::default() };
+            // What was forgotten stays forgotten; everything else is read again.
+            manifest = Manifest { version: VERSION, forgotten: manifest.forgotten, ..Manifest::default() };
         }
         private_dir(&index_dir)?;
         let (schema, f) = schema();
@@ -206,12 +237,14 @@ impl Store {
         index
             .tokenizers()
             .register(tokenize::NAME, TextAnalyzer::builder(IdentTokenizer::default()).build());
-        Ok(Store { index, f, manifest_path, manifest })
+        Ok(Store { index, f, manifest_path, manifest, archive_dir, archive })
     }
 
-    /// Re-indexes the transcripts under `<config>/projects` that changed since the last sync
-    /// and drops the ones that are gone, and indexes the prompts in `<config>/history.jsonl`
-    /// whose session has no transcript any more. Returns how many transcripts were indexed.
+    /// Re-indexes the transcripts under `<config>/projects` that changed since the last sync.
+    /// The turns of those that are gone move to the archive and stay searchable (or are
+    /// dropped, without `archive`). Prompts in `<config>/history.jsonl` are indexed for the
+    /// sessions that have neither a transcript nor an archived copy. Returns how many
+    /// transcripts were indexed.
     /// When another cloogle is indexing right now, it does nothing and searches use the index
     /// as it is.
     ///
@@ -229,6 +262,22 @@ impl Store {
         let removed: Vec<&String> =
             self.manifest.files.keys().filter(|p| !current.contains_key(*p)).collect();
 
+        // A transcript that is gone lives on as a file in the archive, written from what the
+        // index has of it. Archived sessions are indexed from those files, like transcripts.
+        // One whose transcript is back (restored from a backup, say) steps aside for it.
+        if self.archive && !removed.is_empty() {
+            archive::save(&self.index, removed.iter().map(|p| String::as_str(p)), &self.archive_dir)?;
+        }
+        let live: HashSet<&str> = current.keys().filter_map(|p| Path::new(p).file_stem()?.to_str()).collect();
+        let stem = |p: &String| Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let archived: HashMap<String, (u64, u64)> =
+            archive::list(&self.archive_dir).into_iter().filter(|(p, _)| !live.contains(stem(p).as_str())).collect();
+        let archive_changed: Vec<&String> =
+            archived.iter().filter(|&(p, v)| self.manifest.archive.get(p) != Some(v)).map(|(p, _)| p).collect();
+        let archive_removed: Vec<&String> =
+            self.manifest.archive.keys().filter(|p| !archived.contains_key(*p)).collect();
+        let archived_sessions: Vec<String> = archived.keys().map(stem).collect();
+
         // The history grows with every prompt typed, nearly always in sessions that have a
         // transcript. When it only grew, read just the new lines: if none is a prompt without a
         // transcript, nothing to index changed. Otherwise (it shrank, or transcripts came or
@@ -237,13 +286,20 @@ impl Store {
         let history_path = config.join("history.jsonl");
         let history_file = history_path.to_string_lossy().into_owned();
         let history_stat = file_stat(&history_path);
-        let transcripts_came_or_went =
-            !removed.is_empty() || changed.iter().any(|p| !self.manifest.files.contains_key(*p));
+        let transcripts_came_or_went = !removed.is_empty()
+            || !archive_changed.is_empty()
+            || !archive_removed.is_empty()
+            || changed.iter().any(|p| !self.manifest.files.contains_key(*p));
         let mut history_state = None;
         let mut prompts = None;
         if history_stat != self.manifest.history.stat || transcripts_came_or_went {
-            let with_transcript: HashSet<&str> =
-                current.keys().filter_map(|p| Path::new(p).file_stem()?.to_str()).collect();
+            // Not to take from the history: sessions with their turns indexed, and forgotten ones.
+            let with_transcript: HashSet<&str> = live
+                .iter()
+                .copied()
+                .chain(archived_sessions.iter().map(String::as_str))
+                .chain(self.manifest.forgotten.iter().map(String::as_str))
+                .collect();
             let bytes = fs::read(&history_path).unwrap_or_default();
             let grown_from = match (self.manifest.history.stat, history_stat) {
                 (Some((_, old)), Some((_, new))) if !transcripts_came_or_went && old <= new => {
@@ -268,7 +324,8 @@ impl Store {
             }
         }
 
-        if changed.is_empty() && removed.is_empty() && prompts.is_none() {
+        let archive_same = archive_changed.is_empty() && archive_removed.is_empty();
+        if changed.is_empty() && removed.is_empty() && prompts.is_none() && archive_same {
             if let Some(state) = history_state {
                 self.manifest.history = state;
                 self.save_manifest()?;
@@ -280,8 +337,15 @@ impl Store {
             Err(TantivyError::LockFailure(..)) => return Ok(0),
             Err(e) => return Err(e.into()),
         };
-        for p in removed.iter().chain(&changed) {
+        for p in removed.iter().chain(&changed).chain(&archive_removed).chain(&archive_changed) {
             writer.delete_term(Term::from_field_text(self.f.path, p));
+        }
+        let mut archive_indexed = HashMap::new();
+        for &file in &archive_changed {
+            if let Some(kept) = archive::load(Path::new(file)) {
+                self.add_archived(&writer, file, &kept)?;
+                archive_indexed.insert(file.clone(), archived[file]);
+            }
         }
         if let Some(prompts) = &prompts {
             writer.delete_term(Term::from_field_text(self.f.path, &history_file));
@@ -329,12 +393,58 @@ impl Store {
                 files.insert(p.clone(), v);
             }
         }
+        // An archived file that could not be read is left out, to be tried again next time.
+        let archive_manifest: HashMap<String, (u64, u64)> = archived
+            .iter()
+            .filter(|&(p, v)| self.manifest.archive.get(p) == Some(v) || archive_indexed.contains_key(p))
+            .map(|(p, v)| (p.clone(), *v))
+            .collect();
         self.manifest.files = files;
+        self.manifest.archive = archive_manifest;
         if let Some(state) = history_state {
             self.manifest.history = state;
         }
         self.save_manifest()?;
         Ok(indexed)
+    }
+
+    fn add_archived(&self, writer: &IndexWriter, file: &str, kept: &archive::Session) -> tantivy::Result<()> {
+        let f = &self.f;
+        for turn in &kept.turns {
+            writer.add_document(doc!(
+                f.path => file,
+                f.session => kept.session.as_str(),
+                f.id => format!("{}:{}", kept.session, turn.turn),
+                f.turn => turn.turn,
+                f.cwd => kept.cwd.as_str(),
+                f.title => kept.title.as_str(),
+                f.ts => turn.ts.as_str(),
+                f.text => turn.text.as_str(),
+                f.source => ARCHIVED,
+                f.when => time::epoch_secs(&turn.ts).unwrap_or(0),
+                f.session_key => session_key(&kept.session),
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Drops the archived session `id` (and its subagents') for good, and keeps its prompts
+    /// from coming back out of the prompt history. Only for a session without a transcript:
+    /// cloogle does not delete Claude Code's files, and would index the transcript again.
+    /// The index catches up at the next sync.
+    pub fn forget(&mut self, id: &str) -> Result<usize> {
+        let transcript = self.manifest.files.keys().find(|p| Path::new(p).file_stem().is_some_and(|s| s == id));
+        if let Some(path) = transcript {
+            return Err(format!("{id} still has its transcript, {path}: delete that first, cloogle only forgets what it alone keeps").into());
+        }
+        let gone = archive::forget(&self.archive_dir, id)?;
+        if !self.manifest.forgotten.iter().any(|s| s == id) {
+            self.manifest.forgotten.push(id.to_string());
+        }
+        // Have the next sync read the prompt history again, without this session.
+        self.manifest.history.stat = None;
+        self.save_manifest()?;
+        Ok(gone)
     }
 
     fn add_prompt(&self, writer: &IndexWriter, history_file: &str, p: &history::Prompt) -> tantivy::Result<()> {
@@ -383,17 +493,9 @@ impl Store {
     }
 
     fn save_manifest(&self) -> Result<()> {
-        let tmp = self.manifest_path.with_extension("json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp)?;
-        file.write_all(&serde_json::to_vec(&self.manifest)?)?;
         // No fsync: the rename is atomic, and a manifest lost in a crash only costs a re-read or
         // a rebuild (an unreadable one makes the next run rebuild), never a wrong index.
-        fs::rename(&tmp, &self.manifest_path)?;
-        Ok(())
+        write_private(&self.manifest_path, &serde_json::to_vec(&self.manifest)?)
     }
 
     fn searcher(&self) -> Result<Searcher> {
@@ -538,6 +640,7 @@ impl Store {
             path: self.str(&doc, self.f.path),
             score,
             prompt_only: self.str(&doc, self.f.source) == HISTORY,
+            archived: self.str(&doc, self.f.source) == ARCHIVED,
             cwd: self.str(&doc, self.f.cwd),
             title: self.str(&doc, self.f.title),
             ts: self.str(&doc, self.f.ts),
@@ -561,6 +664,7 @@ impl Store {
             .files
             .keys()
             .filter_map(|p| Path::new(p).file_stem()?.to_str())
+            .chain(self.manifest.archive.keys().filter_map(|p| Path::new(p).file_stem()?.to_str()))
             .chain(self.manifest.history.sessions.iter().map(String::as_str))
             .filter(|s| s.starts_with(prefix))
             .map(str::to_string)
@@ -585,6 +689,7 @@ impl Store {
                 Ok(TurnDoc {
                     turn: doc.get_first(self.f.turn).and_then(|v| v.as_u64()).unwrap_or_default(),
                     prompt_only: self.str(&doc, self.f.source) == HISTORY,
+                    archived: self.str(&doc, self.f.source) == ARCHIVED,
                     cwd: self.str(&doc, self.f.cwd),
                     title: self.str(&doc, self.f.title),
                     ts: self.str(&doc, self.f.ts),
@@ -615,7 +720,20 @@ fn session_key(session: &str) -> u64 {
     session.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+/// Writes a file only its owner can read, in one step: to a temporary name, then renamed.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&tmp)?.write_all(bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     // Elsewhere the directory gets the permissions of its parent, the user's own profile.
@@ -631,7 +749,7 @@ fn subagent_parent(p: &Path) -> Option<String> {
 }
 
 /// (mtime in ns, size) of a file, or None when it cannot be read.
-fn file_stat(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn file_stat(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64;
     Some((mtime, meta.len()))
@@ -752,7 +870,7 @@ mod tests {
         fs::write(root.join("-w/s1.jsonl"), format!("{}\n{}\n", line("user", "pre-push fails"), line("assistant", "ByteBuddy does not support Java 25")))?;
         fs::write(sub.join("agent-a1.jsonl"), line("user", "look for certificates") + "\n")?;
 
-        let mut store = Store::open(&tmp.join("cache"), false)?;
+        let mut store = Store::open(&tmp.join("cache"), false, false)?;
         assert_eq!(store.sync(&tmp, None)?, 2);
         assert_eq!(store.sync(&tmp, None)?, 0);
 
@@ -818,7 +936,7 @@ mod tests {
         let titled = line("2026-06-01T10:00:00Z", "the walrus migration") + r#"{"type":"ai-title","aiTitle":"Certificates"}"# + "\n";
         fs::write(root.join("new.jsonl"), titled)?;
 
-        let mut store = Store::open(&tmp.join("cache"), false)?;
+        let mut store = Store::open(&tmp.join("cache"), false, false)?;
         assert_eq!(store.sync(&tmp, None)?, 2);
         let ids = |query: &str, opts: Options| -> Result<Vec<String>> {
             Ok(store.search(query, &opts)?.hits.into_iter().map(|h| h.id).collect())
@@ -853,5 +971,103 @@ mod tests {
         assert_eq!(recency(now, 0), 1.0);
         assert_eq!(session_key("a"), session_key("a"));
         assert_ne!(session_key("a"), session_key("b"));
+    }
+
+    #[test]
+    fn keeps_the_turns_of_a_deleted_transcript_until_told_to_forget() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("cloogle-test-archive-{}", std::process::id()));
+        let root = tmp.join("projects").join("-w");
+        let sub = root.join("s1").join("subagents");
+        fs::create_dir_all(&sub)?;
+        let line = |text: &str| {
+            format!(r#"{{"type":"user","cwd":"/w/my-app","timestamp":"2026-06-01T10:00:00Z","message":{{"content":"{text}"}}}}"#) + "\n"
+        };
+        fs::write(root.join("s1.jsonl"), line("the walrus migration") + r#"{"type":"ai-title","aiTitle":"Seals"}"# + "\n" + &line("and the zebra test"))?;
+        fs::write(sub.join("agent-a1.jsonl"), line("look for certificates"))?;
+        fs::write(root.join("s2.jsonl"), line("the gradle build"))?;
+        // The prompt history has s1's first prompt too: it must not come up twice.
+        fs::write(tmp.join("history.jsonl"), r#"{"display":"the walrus migration","project":"/w/my-app","sessionId":"s1","timestamp":0}"#.to_string() + "\n")?;
+        let cache = tmp.join("cache");
+        let ids = |store: &Store, query: &str| -> Result<Vec<(String, bool, bool)>> {
+            let opts = Options { per_session: 0, ..Options::default() };
+            Ok(store.search(query, &opts)?.hits.into_iter().map(|h| (h.id, h.archived, h.prompt_only)).collect())
+        };
+        let hit = |id: &str, archived: bool| (id.to_string(), archived, false);
+
+        let mut store = Store::open(&cache, false, true)?;
+        assert_eq!(store.sync(&tmp, None)?, 3);
+        assert_eq!(ids(&store, "walrus")?, [hit("s1:0", false)]);
+
+        // Claude Code cleans up s1 and its subagent: their turns stay, as they were.
+        fs::remove_file(root.join("s1.jsonl"))?;
+        fs::remove_dir_all(root.join("s1"))?;
+        assert_eq!(store.sync(&tmp, None)?, 0);
+        assert_eq!(ids(&store, "walrus")?, [hit("s1:0", true)]);
+        assert_eq!(ids(&store, "zebra")?, [hit("s1:1", true)]);
+        assert_eq!(ids(&store, "certificates")?, [hit("agent-a1:0", true)]);
+        assert_eq!(ids(&store, "gradle")?, [hit("s2:0", false)]);
+        let turns = store.session(&store.resolve("s1")?)?;
+        assert_eq!((turns.len(), turns[0].title.as_str(), turns[0].archived), (2, "Seals", true));
+        assert_eq!(turns[1].text, "USER: and the zebra test\n");
+        assert_eq!(store.sync(&tmp, None)?, 0);
+        assert_eq!(ids(&store, "walrus")?.len(), 1);
+
+        // A rebuild reads the archive like the transcripts.
+        drop(store);
+        let mut store = Store::open(&cache, true, true)?;
+        assert_eq!(store.sync(&tmp, None)?, 1);
+        assert_eq!(ids(&store, "walrus")?, [hit("s1:0", true)]);
+
+        // A transcript deleted since the last run is saved from the index a rebuild replaces.
+        fs::remove_file(root.join("s2.jsonl"))?;
+        drop(store);
+        let mut store = Store::open(&cache, true, true)?;
+        assert_eq!(store.sync(&tmp, None)?, 0);
+        assert_eq!(ids(&store, "gradle")?, [hit("s2:0", true)]);
+
+        // Forgetting drops a session and its subagents, and its prompts do not come back from
+        // the history. A session with a transcript is not forgotten.
+        assert_eq!(store.forget("s1")?, 2);
+        store.sync(&tmp, None)?;
+        assert!(ids(&store, "walrus")?.is_empty());
+        assert!(ids(&store, "certificates")?.is_empty());
+        assert!(store.resolve("s1").is_err());
+        assert_eq!(ids(&store, "gradle")?, [hit("s2:0", true)]);
+        fs::write(root.join("s3.jsonl"), line("the heron cache"))?;
+        store.sync(&tmp, None)?;
+        assert!(store.forget("s3").is_err());
+
+        // Still forgotten after a rebuild.
+        drop(store);
+        let mut store = Store::open(&cache, true, true)?;
+        store.sync(&tmp, None)?;
+        assert!(ids(&store, "walrus")?.is_empty());
+
+        // A transcript that is back takes over from its archived copy.
+        fs::write(root.join("s2.jsonl"), line("the gradle build"))?;
+        store.sync(&tmp, None)?;
+        assert_eq!(ids(&store, "gradle")?, [hit("s2:0", false)]);
+
+        drop(store);
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn without_archiving_a_deleted_transcript_leaves_only_its_prompts() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("cloogle-test-noarchive-{}", std::process::id()));
+        let root = tmp.join("projects").join("-w");
+        fs::create_dir_all(&root)?;
+        let line = r#"{"type":"user","cwd":"/w","timestamp":"2026-06-01T10:00:00Z","message":{"content":"the walrus migration"}}"#;
+        fs::write(root.join("s1.jsonl"), format!("{line}\n"))?;
+        let mut store = Store::open(&tmp.join("cache"), false, false)?;
+        store.sync(&tmp, None)?;
+        fs::remove_file(root.join("s1.jsonl"))?;
+        store.sync(&tmp, None)?;
+        assert!(store.search("walrus", &Options::default())?.hits.is_empty());
+        assert!(!tmp.join("cache").join("archive").exists());
+        drop(store);
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
     }
 }
