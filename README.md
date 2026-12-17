@@ -2,7 +2,8 @@
 
 Search engine for your Claude Code sessions. It indexes every transcript under
 `~/.claude/projects` (subagents included) and finds the turn where something was
-solved, typo-tolerant and in milliseconds.
+solved, typo-tolerant and in milliseconds. Sessions whose transcript was cleaned up
+still turn up from your prompt history, marked `[prompt only]`.
 
 ```
 $ cloogle load_config
@@ -52,6 +53,12 @@ cloogle index                   rebuild the index from scratch
   sliding window over the matches), not the one repeating one word most. The tokenizer scans
   bytes with an ASCII fast path and allocates nothing per token, and the hits' snippets are
   built in parallel.
+- **Prompt history.** Claude Code deletes transcripts after `cleanupPeriodDays`, but
+  `~/.claude/history.jsonl` keeps every prompt you typed. Prompts of sessions without a
+  transcript are indexed as `[prompt only]` turns, with the text you pasted (inline, or from
+  `paste-cache/` while it lasts). Prompts of sessions that still have a transcript are only
+  indexed in it. The history grows with every prompt, so a sync reads just its new lines, and
+  re-indexes it only when the prompt-only set changed.
 - **Always fresh.** A manifest records each transcript's mtime and size. Every run
   re-indexes only what changed, normally just the session in progress.
 
@@ -59,6 +66,7 @@ The index lives in `~/.cache/cloogle` (mode 0700). It holds transcript text, whi
 include secrets, so keep it local. This repo must never contain transcripts or index files;
 tests use synthetic data.
 
-Transcripts are read from `$CLAUDE_CONFIG_DIR/projects` when that is set. Claude Code
-deletes transcripts older than `cleanupPeriodDays` (default 30) from `settings.json`, and the
-index follows. Raise that setting to keep your history searchable.
+Transcripts and the prompt history are read from `$CLAUDE_CONFIG_DIR` (default `~/.claude`).
+Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30) from
+`settings.json`; after that only your prompts are left. Raise that setting (e.g. to 3650) to
+keep whole sessions searchable.

@@ -187,7 +187,7 @@ fn result_text(content: &Value) -> String {
 }
 
 /// Keeps the head and tail of a long string: errors tend to sit at the end of an output.
-fn clip(s: &str, cap: usize) -> std::borrow::Cow<'_, str> {
+pub fn clip(s: &str, cap: usize) -> std::borrow::Cow<'_, str> {
     if s.len() <= cap {
         return s.into();
     }

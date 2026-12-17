@@ -27,6 +27,7 @@ use tantivy::{
     Term,
 };
 
+use crate::history;
 use crate::snippet::{self, Match};
 use crate::tokenize::{self, IdentTokenizer};
 use crate::transcript;
@@ -34,7 +35,7 @@ use crate::transcript;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Bump when the schema or what goes into a turn changes: the index is then rebuilt.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const WRITER_HEAP: usize = 256 << 20;
 const TITLE_BOOST: f32 = 2.0;
 const PREFIX_BOOST: f32 = 0.7;
@@ -52,7 +53,11 @@ struct Fields {
     title: Field,
     ts: Field,
     text: Field,
+    /// "history" for a prompt kept only in the prompt history; unset for transcript turns.
+    source: Field,
 }
+
+const HISTORY: &str = "history";
 
 fn schema() -> (Schema, Fields) {
     let ident = TextOptions::default()
@@ -72,6 +77,7 @@ fn schema() -> (Schema, Fields) {
         title: b.add_text_field("title", ident.clone()),
         ts: b.add_text_field("ts", STORED),
         text: b.add_text_field("text", ident),
+        source: b.add_text_field("source", STORED),
     };
     (b.build(), f)
 }
@@ -81,6 +87,19 @@ struct Manifest {
     version: u32,
     /// path -> (mtime in ns, size)
     files: HashMap<String, (u64, u64)>,
+    #[serde(default)]
+    history: HistoryState,
+}
+
+/// What was indexed from the prompt history.
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct HistoryState {
+    /// (mtime in ns, size) of history.jsonl when last read.
+    stat: Option<(u64, u64)>,
+    /// history::fingerprint of the prompts indexed.
+    fingerprint: u64,
+    /// The sessions those prompts belong to.
+    sessions: Vec<String>,
 }
 
 pub struct Store {
@@ -92,6 +111,8 @@ pub struct Store {
 
 pub struct Hit {
     pub id: String,
+    /// Only the prompt survives: the session's transcript was deleted.
+    pub prompt_only: bool,
     pub cwd: String,
     pub title: String,
     pub ts: String,
@@ -101,6 +122,7 @@ pub struct Hit {
 
 pub struct TurnDoc {
     pub turn: u64,
+    pub prompt_only: bool,
     pub cwd: String,
     pub title: String,
     pub ts: String,
@@ -122,7 +144,7 @@ impl Store {
             if index_dir.exists() {
                 fs::remove_dir_all(&index_dir)?;
             }
-            manifest = Manifest { version: VERSION, files: HashMap::new() };
+            manifest = Manifest { version: VERSION, ..Manifest::default() };
         }
         private_dir(&index_dir)?;
         let (schema, f) = schema();
@@ -133,16 +155,18 @@ impl Store {
         Ok(Store { index, f, manifest_path, manifest })
     }
 
-    /// Re-indexes the transcripts under `root` that changed since the last sync and drops the
-    /// ones that are gone. Returns how many files were indexed. When another cloogle is
-    /// indexing right now, it does nothing and searches use the index as it is.
+    /// Re-indexes the transcripts under `<config>/projects` that changed since the last sync
+    /// and drops the ones that are gone, and indexes the prompts in `<config>/history.jsonl`
+    /// whose session has no transcript any more. Returns how many transcripts were indexed.
+    /// When another cloogle is indexing right now, it does nothing and searches use the index
+    /// as it is.
     ///
     /// The transcript of session `skip` is left as it was indexed: it is the session running
     /// this search, which changes on every turn and is excluded from the results anyway. A
     /// later sync from anywhere else picks it up.
-    pub fn sync(&mut self, root: &Path, skip: Option<&str>) -> Result<usize> {
+    pub fn sync(&mut self, config: &Path, skip: Option<&str>) -> Result<usize> {
         let skipped = |p: &str| skip.is_some_and(|id| Path::new(p).file_stem().is_some_and(|s| s == id));
-        let current = list_transcripts(root)?;
+        let current = list_transcripts(&config.join("projects"))?;
         let changed: Vec<&String> = current
             .iter()
             .filter(|&(p, v)| self.manifest.files.get(p) != Some(v) && !skipped(p))
@@ -150,7 +174,51 @@ impl Store {
             .collect();
         let removed: Vec<&String> =
             self.manifest.files.keys().filter(|p| !current.contains_key(*p)).collect();
-        if changed.is_empty() && removed.is_empty() {
+
+        // The history grows with every prompt typed, nearly always in sessions that have a
+        // transcript. When it only grew, read just the new lines: if none is a prompt without a
+        // transcript, nothing to index changed. Otherwise (it shrank, or transcripts came or
+        // went) read it all, and re-index its prompts only when the ones without a transcript
+        // changed.
+        let history_path = config.join("history.jsonl");
+        let history_file = history_path.to_string_lossy().into_owned();
+        let history_stat = file_stat(&history_path);
+        let transcripts_came_or_went =
+            !removed.is_empty() || changed.iter().any(|p| !self.manifest.files.contains_key(*p));
+        let mut history_state = None;
+        let mut prompts = None;
+        if history_stat != self.manifest.history.stat || transcripts_came_or_went {
+            let with_transcript: HashSet<&str> =
+                current.keys().filter_map(|p| Path::new(p).file_stem()?.to_str()).collect();
+            let bytes = fs::read(&history_path).unwrap_or_default();
+            let grown_from = match (self.manifest.history.stat, history_stat) {
+                (Some((_, old)), Some((_, new))) if !transcripts_came_or_went && old <= new => {
+                    Some(old as usize).filter(|&old| old <= bytes.len())
+                }
+                _ => None,
+            };
+            let only_prompts_with_transcripts_added = grown_from
+                .is_some_and(|old| history::orphan_prompts(&bytes[old..], config, &with_transcript).is_empty());
+            if only_prompts_with_transcripts_added {
+                history_state = Some(HistoryState { stat: history_stat, ..self.manifest.history.clone() });
+            } else {
+                let orphans = history::orphan_prompts(&bytes, config, &with_transcript);
+                let fingerprint = history::fingerprint(&orphans);
+                let mut sessions: Vec<String> = orphans.iter().map(|p| p.session.clone()).collect();
+                sessions.sort();
+                sessions.dedup();
+                if fingerprint != self.manifest.history.fingerprint {
+                    prompts = Some(orphans);
+                }
+                history_state = Some(HistoryState { stat: history_stat, fingerprint, sessions });
+            }
+        }
+
+        if changed.is_empty() && removed.is_empty() && prompts.is_none() {
+            if let Some(state) = history_state {
+                self.manifest.history = state;
+                self.save_manifest()?;
+            }
             return Ok(0);
         }
         let writer: IndexWriter = match self.index.writer(WRITER_HEAP) {
@@ -160,6 +228,12 @@ impl Store {
         };
         for p in removed.iter().chain(&changed) {
             writer.delete_term(Term::from_field_text(self.f.path, p));
+        }
+        if let Some(prompts) = &prompts {
+            writer.delete_term(Term::from_field_text(self.f.path, &history_file));
+            for p in prompts {
+                self.add_prompt(&writer, &history_file, p)?;
+            }
         }
 
         let next = AtomicUsize::new(0);
@@ -202,8 +276,26 @@ impl Store {
             }
         }
         self.manifest.files = files;
+        if let Some(state) = history_state {
+            self.manifest.history = state;
+        }
         self.save_manifest()?;
         Ok(indexed)
+    }
+
+    fn add_prompt(&self, writer: &IndexWriter, history_file: &str, p: &history::Prompt) -> tantivy::Result<()> {
+        let f = &self.f;
+        writer.add_document(doc!(
+            f.path => history_file,
+            f.session => p.session.as_str(),
+            f.id => format!("{}:{}", p.session, p.turn),
+            f.turn => p.turn,
+            f.cwd => p.project.as_str(),
+            f.ts => p.ts.as_str(),
+            f.text => p.text.as_str(),
+            f.source => HISTORY,
+        ))?;
+        Ok(())
     }
 
     fn add_transcript(&self, writer: &IndexWriter, path: &str, bytes: &[u8]) -> tantivy::Result<()> {
@@ -236,7 +328,8 @@ impl Store {
         let tmp = self.manifest_path.with_extension("json.tmp");
         let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         file.write_all(&serde_json::to_vec(&self.manifest)?)?;
-        file.sync_all()?;
+        // No fsync: the rename is atomic, and a manifest lost in a crash only costs a re-read or
+        // a rebuild (an unreadable one makes the next run rebuild), never a wrong index.
         fs::rename(&tmp, &self.manifest_path)?;
         Ok(())
     }
@@ -319,6 +412,7 @@ impl Store {
         let snippet = snippet::snippet(text, terms, SNIPPET_CHARS);
         Ok(Hit {
             id: self.str(&doc, self.f.id),
+            prompt_only: self.str(&doc, self.f.source) == HISTORY,
             cwd: self.str(&doc, self.f.cwd),
             title: self.str(&doc, self.f.title),
             ts: self.str(&doc, self.f.ts),
@@ -344,6 +438,7 @@ impl Store {
             .files
             .keys()
             .filter_map(|p| Path::new(p).file_stem()?.to_str())
+            .chain(self.manifest.history.sessions.iter().map(String::as_str))
             .filter(|s| s.starts_with(prefix))
             .map(str::to_string)
             .collect();
@@ -366,6 +461,7 @@ impl Store {
                 let doc: TantivyDocument = searcher.doc(a)?;
                 Ok(TurnDoc {
                     turn: doc.get_first(self.f.turn).and_then(|v| v.as_u64()).unwrap_or_default(),
+                    prompt_only: self.str(&doc, self.f.source) == HISTORY,
                     cwd: self.str(&doc, self.f.cwd),
                     title: self.str(&doc, self.f.title),
                     ts: self.str(&doc, self.f.ts),
@@ -390,6 +486,13 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 fn subagent_parent(p: &Path) -> Option<String> {
     let dir = p.parent()?;
     (dir.file_name()? == "subagents").then(|| dir.parent()?.file_name()?.to_str().map(str::to_string))?
+}
+
+/// (mtime in ns, size) of a file, or None when it cannot be read.
+fn file_stat(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((mtime, meta.len()))
 }
 
 /// Every `*.jsonl` under `root`, with its (mtime in ns, size).
@@ -502,8 +605,8 @@ mod tests {
         fs::write(sub.join("agent-a1.jsonl"), line("user", "look for certificates") + "\n")?;
 
         let mut store = Store::open(&tmp.join("cache"), false)?;
-        assert_eq!(store.sync(&root, None)?, 2);
-        assert_eq!(store.sync(&root, None)?, 0);
+        assert_eq!(store.sync(&tmp, None)?, 2);
+        assert_eq!(store.sync(&tmp, None)?, 0);
 
         let hits = store.search("bytebudy java", None, None, 5)?; // typo
         assert_eq!(hits[0].id, "s1:0");
@@ -516,16 +619,39 @@ mod tests {
         let mut f = fs::OpenOptions::new().append(true).open(root.join("-w/s1.jsonl"))?;
         writeln!(f, "{}", line("user", "now the gradle build"))?;
         fs::remove_file(sub.join("agent-a1.jsonl"))?;
-        assert_eq!(store.sync(&root, None)?, 1);
+        assert_eq!(store.sync(&tmp, None)?, 1);
         assert_eq!(store.session("s1")?.len(), 2);
 
         // The session doing the search is not re-indexed while it runs, but is caught up later.
         writeln!(f, "{}", line("user", "and the zebra test"))?;
-        assert_eq!(store.sync(&root, Some("s1"))?, 0);
+        assert_eq!(store.sync(&tmp, Some("s1"))?, 0);
         assert!(store.search("zebra", None, None, 5)?.is_empty());
-        assert_eq!(store.sync(&root, None)?, 1);
+        assert_eq!(store.sync(&tmp, None)?, 1);
         assert_eq!(store.search("zebra", None, None, 5)?[0].id, "s1:2");
         assert!(store.search("certificates", None, None, 5)?.is_empty());
+
+        // Prompts of a session without a transcript come from the history, once; a prompt of a
+        // session with one is only in its turn. When a transcript goes, its prompts take over.
+        let history = |entries: &[(&str, &str)]| -> String {
+            entries.iter().map(|(s, d)| format!(r#"{{"display":"{d}","project":"/w/old","sessionId":"{s}","timestamp":0}}"#) + "\n").collect()
+        };
+        fs::write(tmp.join("history.jsonl"), history(&[("s1", "pre-push fails"), ("s9", "the walrus migration")]))?;
+        assert_eq!(store.sync(&tmp, None)?, 0);
+        let hits = store.search("walrus", None, None, 5)?;
+        assert_eq!((hits[0].id.as_str(), hits[0].prompt_only), ("s9:0", true));
+        assert_eq!(store.search("pre-push", None, None, 5)?.len(), 1);
+        assert_eq!(store.resolve("s9")?, "s9");
+        let mut h = fs::OpenOptions::new().append(true).open(tmp.join("history.jsonl"))?;
+        write!(h, "{}", history(&[("s1", "typed in a live session")]))?;
+        assert_eq!(store.sync(&tmp, None)?, 0);
+        assert!(store.search("typed", None, None, 5)?.is_empty());
+        write!(h, "{}", history(&[("s9", "the walrus again")]))?;
+        store.sync(&tmp, None)?;
+        assert_eq!(store.search("walrus again", None, None, 5)?[0].id, "s9:1");
+        fs::remove_file(root.join("-w/s1.jsonl"))?;
+        store.sync(&tmp, None)?;
+        let hits = store.search("pre-push", None, None, 5)?;
+        assert_eq!((hits.len(), hits[0].id.as_str(), hits[0].prompt_only), (1, "s1:0", true));
 
         fs::remove_dir_all(&tmp)?;
         Ok(())

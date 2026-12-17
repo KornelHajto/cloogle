@@ -1,3 +1,4 @@
+mod history;
 mod index;
 mod snippet;
 mod tokenize;
@@ -22,7 +23,8 @@ usage:
 <session> is any unique prefix of a session (or subagent) id.
 -p keeps turns whose working directory contains all words of <project>.
 
-Transcripts are read from $CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects).
+Transcripts are read from $CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects), and
+prompts whose transcript was cleaned up from $CLAUDE_CONFIG_DIR/history.jsonl.
 The index is kept in $XDG_CACHE_HOME/cloogle (default ~/.cache/cloogle) and
 brought up to date on every run.";
 
@@ -49,7 +51,7 @@ fn run() -> Result<()> {
     // Inside Claude Code, the session running cloogle changes on every turn and would match its
     // own query: it is neither re-indexed nor shown.
     let current = env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
-    let indexed = store.sync(&projects_dir()?, current.as_deref())?;
+    let indexed = store.sync(&config_dir()?, current.as_deref())?;
     if cmd == "index" || started.elapsed() > Duration::from_secs(1) {
         eprintln!("indexed {indexed} transcript(s) in {:.1}s", started.elapsed().as_secs_f32());
     }
@@ -88,7 +90,7 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
             i + 1,
             when(&hit.ts),
             style.bold(&home_to_tilde(&hit.cwd)),
-            hit.title
+            if hit.prompt_only { style.dim(PROMPT_ONLY) } else { hit.title.clone() }
         );
         println!("    {}", style.dim(&hit.id));
         println!("    {}\n", highlight(hit, &style));
@@ -106,9 +108,12 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     let turns = store.session(&id)?;
     let first = turns.first().ok_or_else(|| format!("{id} has no turns"))?;
     let style = Style::new();
-    println!("{}  {}", style.bold(&id), first.title);
+    let title = if first.prompt_only { style.dim(PROMPT_ONLY) } else { first.title.clone() };
+    println!("{}  {title}", style.bold(&id));
     println!("{}", home_to_tilde(&first.cwd));
-    if !id.starts_with("agent-") {
+    if first.prompt_only {
+        println!("{}", style.dim("the transcript was cleaned up: only your prompts were kept"));
+    } else if !id.starts_with("agent-") {
         println!("{}", style.dim(&format!("resume: cd {} && claude --resume {id}", first.cwd)));
     }
     println!();
@@ -128,10 +133,13 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn projects_dir() -> Result<PathBuf> {
+/// Marks hits from the prompt history, whose transcript is gone.
+const PROMPT_ONLY: &str = "[prompt only]";
+
+fn config_dir() -> Result<PathBuf> {
     match env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join("projects")),
-        None => Ok(home()?.join(".claude/projects")),
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(home()?.join(".claude")),
     }
 }
 
