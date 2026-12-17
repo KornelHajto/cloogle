@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::columnar::Column;
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery,
+};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STORED,
     STRING,
@@ -39,7 +41,7 @@ use crate::transcript;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Bump when the schema or what goes into a turn changes: the index is then rebuilt.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const WRITER_HEAP: usize = 256 << 20;
 const TITLE_BOOST: f32 = 2.0;
 const PREFIX_BOOST: f32 = 0.7;
@@ -73,6 +75,12 @@ struct Fields {
     when: Field,
     /// A hash of `session`: to count hits per session without loading them.
     session_key: Field,
+    /// What the `file:`, `tool:`, `branch:` and `pr:` filters look in: the files the turn's
+    /// tool calls worked on, the tools it called, its git branch, its session's pull requests.
+    files: Field,
+    tools: Field,
+    branch: Field,
+    pr: Field,
 }
 
 const HISTORY: &str = "history";
@@ -96,10 +104,14 @@ fn schema() -> (Schema, Fields) {
         cwd: b.add_text_field("cwd", ident.clone()),
         title: b.add_text_field("title", ident.clone()),
         ts: b.add_text_field("ts", STORED),
-        text: b.add_text_field("text", ident),
+        text: b.add_text_field("text", ident.clone()),
         source: b.add_text_field("source", STORED),
         when: b.add_u64_field(WHEN, FAST | INDEXED),
         session_key: b.add_u64_field(SESSION_KEY, FAST),
+        files: b.add_text_field("files", ident.clone()),
+        tools: b.add_text_field("tools", ident.clone()),
+        branch: b.add_text_field("branch", ident.clone()),
+        pr: b.add_text_field("pr", ident),
     };
     (b.build(), f)
 }
@@ -154,11 +166,42 @@ pub struct Options<'a> {
     /// At most this many turns of one session, so that one long session does not fill the
     /// results; 0 for no cap.
     pub per_session: usize,
+    pub filters: Filters,
+}
+
+/// The filters of `query`: each value is tokenized like text, and a turn is kept when the
+/// field has all its words (`file: ["src/auth.rs"]` keeps a turn that touched
+/// `/w/app/src/auth.rs`). Several values must all match.
+#[derive(Default)]
+pub struct Filters {
+    pub file: Vec<String>,
+    pub branch: Vec<String>,
+    pub tool: Vec<String>,
+    pub pr: Vec<String>,
+    /// Words a turn's text must not have.
+    pub not: Vec<String>,
+    /// Keep turns up to this moment, in seconds since the epoch.
+    pub until: Option<u64>,
+}
+
+impl Filters {
+    pub fn is_empty(&self) -> bool {
+        let lists = [&self.file, &self.branch, &self.tool, &self.pr, &self.not];
+        lists.iter().all(|l| l.is_empty()) && self.until.is_none()
+    }
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { project: None, exclude: None, limit: 10, since: None, by_date: false, per_session: 3 }
+        Options {
+            project: None,
+            exclude: None,
+            limit: 10,
+            since: None,
+            by_date: false,
+            per_session: 3,
+            filters: Filters::default(),
+        }
     }
 }
 
@@ -184,6 +227,9 @@ pub struct Hit {
     pub cwd: String,
     pub title: String,
     pub ts: String,
+    pub branch: String,
+    pub files: Vec<String>,
+    pub tools: Vec<String>,
     pub fragment: String,
     pub highlights: Vec<Range<usize>>,
 }
@@ -411,7 +457,7 @@ impl Store {
     fn add_archived(&self, writer: &IndexWriter, file: &str, kept: &archive::Session) -> tantivy::Result<()> {
         let f = &self.f;
         for turn in &kept.turns {
-            writer.add_document(doc!(
+            let mut doc = doc!(
                 f.path => file,
                 f.session => kept.session.as_str(),
                 f.id => format!("{}:{}", kept.session, turn.turn),
@@ -423,7 +469,9 @@ impl Store {
                 f.source => ARCHIVED,
                 f.when => time::epoch_secs(&turn.ts).unwrap_or(0),
                 f.session_key => session_key(&kept.session),
-            ))?;
+            );
+            self.tag(&mut doc, &turn.files, &turn.tools, &turn.branch, &kept.prs);
+            writer.add_document(doc)?;
         }
         Ok(())
     }
@@ -476,7 +524,7 @@ impl Store {
             None => t.title,
         };
         for (i, turn) in t.turns.into_iter().enumerate() {
-            writer.add_document(doc!(
+            let mut doc = doc!(
                 f.path => path,
                 f.session => stem.as_ref(),
                 f.id => format!("{stem}:{i}"),
@@ -487,9 +535,23 @@ impl Store {
                 f.session_key => session_key(&stem),
                 f.ts => turn.ts,
                 f.text => turn.text,
-            ))?;
+            );
+            self.tag(&mut doc, &turn.files, &turn.tools, &turn.branch, &t.prs);
+            writer.add_document(doc)?;
         }
         Ok(())
+    }
+
+    /// Adds what the filters look in.
+    fn tag(&self, doc: &mut TantivyDocument, files: &[String], tools: &[String], branch: &str, prs: &[String]) {
+        for (field, values) in [(self.f.files, files), (self.f.tools, tools), (self.f.pr, prs)] {
+            for value in values {
+                doc.add_text(field, value);
+            }
+        }
+        if !branch.is_empty() {
+            doc.add_text(self.f.branch, branch);
+        }
     }
 
     fn save_manifest(&self) -> Result<()> {
@@ -506,13 +568,14 @@ impl Store {
     /// Turns matching every query word come first, then turns matching some of them. Each word
     /// also matches its prefix extensions and near typos, scored lower. Within each group the
     /// best match comes first, a recent turn a little ahead of an equal old one, or the newest
-    /// when `opts.by_date`.
+    /// when `opts.by_date`. A query of filters alone lists what they keep, newest first.
     pub fn search(&self, query: &str, opts: &Options) -> Result<Found> {
         let searcher = self.searcher()?;
         let words = words(query);
-        if words.is_empty() {
+        if words.is_empty() && opts.filters.is_empty() && opts.since.is_none() {
             return Ok(Found::default());
         }
+        let by_date = opts.by_date || words.is_empty();
         let expansions = words
             .iter()
             .map(|w| expand(&searcher, self.f.text, w))
@@ -524,18 +587,34 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let groups: Vec<Box<dyn Query>> =
             expansions.iter().zip(&in_titles).map(|(text, title)| self.word_query(text, title)).collect();
-        let filter: Vec<(Occur, Box<dyn Query>)> = words_of(opts.project)
+        let mut filter: Vec<(Occur, Box<dyn Query>)> = words_of(opts.project)
             .into_iter()
             .map(|w| (Occur::Must, term_query(self.f.cwd, &w)))
             .chain(opts.exclude.map(|id| {
                 let q = TermQuery::new(Term::from_field_text(self.f.session, id), IndexRecordOption::Basic);
                 (Occur::MustNot, Box::new(q) as Box<dyn Query>)
             }))
-            .chain(opts.since.map(|since| {
-                let from = Bound::Included(Term::from_field_u64(self.f.when, since));
-                (Occur::Must, Box::new(RangeQuery::new(from, Bound::Unbounded)) as Box<dyn Query>)
-            }))
             .collect();
+        let fl = &opts.filters;
+        if opts.since.is_some() || fl.until.is_some() {
+            let bound = |at: Option<u64>| {
+                at.map_or(Bound::Unbounded, |at| Bound::Included(Term::from_field_u64(self.f.when, at)))
+            };
+            filter.push((Occur::Must, Box::new(RangeQuery::new(bound(opts.since), bound(fl.until)))));
+        }
+        let f = &self.f;
+        for (field, values) in [(f.files, &fl.file), (f.branch, &fl.branch), (f.tools, &fl.tool), (f.pr, &fl.pr)] {
+            for word in values.iter().flat_map(|v| self::words(v)) {
+                filter.push((Occur::Must, term_query(field, &word)));
+            }
+        }
+        for word in fl.not.iter().flat_map(|v| self::words(v)) {
+            filter.push((Occur::MustNot, term_query(f.text, &word)));
+        }
+        if words.is_empty() {
+            // Filters alone: every turn they keep. (A query needs something it must match.)
+            filter.push((Occur::Must, Box::new(AllQuery)));
+        }
 
         let every = BooleanQuery::new(
             groups.iter().map(|g| (Occur::Must, g.box_clone())).chain(filter.iter().map(|(o, q)| (*o, q.box_clone()))).collect(),
@@ -553,11 +632,13 @@ impl Store {
         let mut per_session: HashMap<u64, usize> = HashMap::new();
         let mut chosen: Vec<(DocAddress, f32)> = Vec::new();
         let mut held_back: HashSet<DocAddress> = HashSet::new();
-        for query in [&every, &some] {
+        // Without words there is no "some of them" to fall back on.
+        let tiers = if words.is_empty() { vec![&every] } else { vec![&every, &some] };
+        for query in tiers {
             if chosen.len() >= opts.limit {
                 break;
             }
-            let found: Vec<(f32, DocAddress)> = if opts.by_date {
+            let found: Vec<(f32, DocAddress)> = if by_date {
                 let newest = TopDocs::with_limit(pool).order_by_u64_field(WHEN, Order::Desc);
                 searcher.search(query, &newest)?.into_iter().map(|(_, a)| (0.0, a)).collect()
             } else {
@@ -571,10 +652,10 @@ impl Store {
                 }
                 let (when, session) = &columns[&a.segment_ord];
                 let when = when.first(a.doc_id).unwrap_or(0);
-                let score = if opts.by_date { score } else { score * recency(now, when) };
+                let score = if by_date { score } else { score * recency(now, when) };
                 ranked.push((score, session.first(a.doc_id).unwrap_or(0), a));
             }
-            if !opts.by_date {
+            if !by_date {
                 ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             }
             for (score, session, a) in ranked {
@@ -644,6 +725,9 @@ impl Store {
             cwd: self.str(&doc, self.f.cwd),
             title: self.str(&doc, self.f.title),
             ts: self.str(&doc, self.f.ts),
+            branch: self.str(&doc, self.f.branch),
+            files: self.strs(&doc, self.f.files),
+            tools: self.strs(&doc, self.f.tools),
             fragment: snippet.text,
             highlights: snippet.highlights,
         })
@@ -699,6 +783,10 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         turns.sort_by_key(|t| t.turn);
         Ok(turns)
+    }
+
+    fn strs(&self, doc: &TantivyDocument, field: Field) -> Vec<String> {
+        doc.get_all(field).filter_map(|v| v.as_str()).map(str::to_string).collect()
     }
 
     fn str(&self, doc: &TantivyDocument, field: Field) -> String {
@@ -1066,6 +1154,63 @@ mod tests {
         store.sync(&tmp, None)?;
         assert!(store.search("walrus", &Options::default())?.hits.is_empty());
         assert!(!tmp.join("cache").join("archive").exists());
+        drop(store);
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filters_by_file_branch_tool_pull_request_and_excluded_words() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("cloogle-test-filters-{}", std::process::id()));
+        let root = tmp.join("projects").join("-w");
+        fs::create_dir_all(&root)?;
+        let user = |ts: &str, branch: &str, text: &str| {
+            format!(r#"{{"type":"user","cwd":"/w","gitBranch":"{branch}","timestamp":"{ts}","message":{{"content":"{text}"}}}}"#) + "\n"
+        };
+        let tool = |name: &str, input: &str| {
+            format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"{name}","input":{input}}}]}}}}"#) + "\n"
+        };
+        let s1 = user("2026-06-01T10:00:00Z", "feat/login", "fix the login bug")
+            + &tool("Edit", r#"{"file_path":"/w/app/src/auth.rs"}"#)
+            + &user("2026-06-02T10:00:00Z", "feat/login", "run the login tests in docker")
+            + &tool("Bash", r#"{"command":"cargo test"}"#)
+            + r#"{"type":"pr-link","prNumber":12,"prUrl":"https://github.com/o/r/pull/12","prRepository":"o/r"}"#
+            + "\n";
+        let s2 = user("2026-06-03T10:00:00Z", "main", "the login page copy") + &tool("Read", r#"{"file_path":"/w/app/README.md"}"#);
+        fs::write(root.join("s1.jsonl"), s1)?;
+        fs::write(root.join("s2.jsonl"), s2)?;
+
+        let cache = tmp.join("cache");
+        let mut store = Store::open(&cache, false, true)?;
+        store.sync(&tmp, None)?;
+        let ids = |store: &Store, query: &str| -> Result<Vec<String>> {
+            let parsed = crate::query::parse(query, time::now())?;
+            let opts = Options { since: parsed.since, filters: parsed.filters, ..Options::default() };
+            Ok(store.search(&parsed.words, &opts)?.hits.into_iter().map(|h| h.id).collect())
+        };
+
+        assert_eq!(ids(&store, "login file:auth.rs")?, ["s1:0"]);
+        assert_eq!(ids(&store, "login file:src/auth.rs")?, ["s1:0"]);
+        assert!(ids(&store, "login file:lib/auth.rs")?.is_empty());
+        assert_eq!(ids(&store, "login branch:main")?, ["s2:0"]);
+        assert_eq!(ids(&store, "login tool:bash")?, ["s1:1"]);
+        assert_eq!(ids(&store, "login -docker branch:feat/login")?, ["s1:0"]);
+        assert_eq!(ids(&store, "login after:2026-06-02 before:2026-06-03")?, ["s1:1"]);
+        // Filters alone: what they keep, newest first.
+        assert_eq!(ids(&store, "pr:12")?, ["s1:1", "s1:0"]);
+        assert_eq!(ids(&store, "pr:o/r#12 tool:edit")?, ["s1:0"]);
+        assert_eq!(ids(&store, "file:readme.md")?, ["s2:0"]);
+        assert_eq!(ids(&store, "-login")?, Vec::<String>::new());
+        assert_eq!(ids(&store, "after:2026-06-02")?, ["s2:0", "s1:1"]);
+        let hit = &store.search("copy", &Options::default())?.hits[0];
+        assert_eq!((hit.branch.as_str(), hit.files.as_slice(), hit.tools.as_slice()), ("main", &["/w/app/README.md".to_string()][..], &["Read".to_string()][..]));
+
+        // An archived session keeps what the filters look in.
+        fs::remove_file(root.join("s1.jsonl"))?;
+        store.sync(&tmp, None)?;
+        assert_eq!(ids(&store, "login file:auth.rs branch:feat/login")?, ["s1:0"]);
+        assert_eq!(ids(&store, "pr:12 tool:bash")?, ["s1:1"]);
+
         drop(store);
         fs::remove_dir_all(&tmp)?;
         Ok(())

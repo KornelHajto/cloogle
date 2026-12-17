@@ -30,6 +30,21 @@ Useful options, the same in both forms:
 | `-n <n>` | `limit` | number of hits (default 10) |
 | `--per-session <n>` | `per_session` | turns per session (default 3, 0 for all) |
 
+Filters go inside the query, next to its words or on their own (the tool also takes `file`,
+`branch` and `tool` as arguments):
+
+| Filter | Keeps turns |
+|---|---|
+| `file:auth.rs`, `file:src/auth.rs` | whose tool calls read or wrote that file |
+| `branch:feat/login` | that ran on that git branch |
+| `tool:bash` | that called that tool |
+| `pr:123` | of a session linked to that pull request |
+| `after:7d`, `before:2026-11-03` | of that time |
+| `-word` | without that word |
+
+"Which session changed `auth.rs`?" is `file:auth.rs` alone: with no words, the newest
+matching turns come back.
+
 ## Writing a good query
 
 - Search for what would be *written* in the session: an error message's distinctive words,

@@ -3,6 +3,7 @@ mod history;
 mod index;
 mod json;
 mod mcp;
+mod query;
 mod snippet;
 mod time;
 mod tokenize;
@@ -33,6 +34,14 @@ search options:
       --sort date         newest first, instead of best first
       --per-session <n>   at most n turns of one session (default 3, 0 for no cap)
       --json              one JSON object per result, one per line
+
+filters, written in the query next to its words (or alone, to list what they keep):
+  file:auth.rs            turns whose tool calls read or wrote that file
+  branch:feat/login       turns that ran on that git branch
+  tool:bash               turns that called that tool
+  pr:123                  turns of a session linked to that pull request
+  after:7d before:<date>  turns of that time
+  -word                   turns without that word
 
 <session> is any unique prefix of a session (or subagent) id. show takes --json too.
 
@@ -118,11 +127,14 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
             _ => words.push(arg.as_str()),
         }
     }
-    if words.is_empty() {
+    let parsed = query::parse(&words.join(" "), time::now())?;
+    opts.since = parsed.since.or(opts.since);
+    if parsed.words.is_empty() && parsed.filters.is_empty() && opts.since.is_none() {
         return Err(format!("nothing to search for\n\n{USAGE}").into());
     }
+    opts.filters = parsed.filters;
 
-    let found = store.search(&words.join(" "), &opts)?;
+    let found = store.search(&parsed.words, &opts)?;
     let hits = found.hits;
     if as_json {
         for hit in &hits {

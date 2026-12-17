@@ -30,6 +30,15 @@ struct Record {
     /// The summary that replaces the conversation so far when the context is compacted.
     #[serde(rename = "isCompactSummary", default)]
     is_compact_summary: bool,
+    #[serde(rename = "gitBranch")]
+    git_branch: Option<String>,
+    /// On a `pr-link` record: the pull request the session opened or was linked to.
+    #[serde(rename = "prUrl")]
+    pr_url: Option<String>,
+    #[serde(rename = "prNumber")]
+    pr_number: Option<u64>,
+    #[serde(rename = "prRepository")]
+    pr_repository: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,15 +85,24 @@ enum Block {
     Other,
 }
 
+#[derive(Default)]
 pub struct Turn {
     pub ts: String,
     pub text: String,
+    /// The files its tool calls read or wrote, as given to the tools.
+    pub files: Vec<String>,
+    /// The tools it called.
+    pub tools: Vec<String>,
+    /// The git branch it ran on, when the working directory was a repository.
+    pub branch: String,
 }
 
 #[derive(Default)]
 pub struct Transcript {
     pub cwd: String,
     pub title: String,
+    /// The session's pull requests, each as `owner/repo number url`.
+    pub prs: Vec<String>,
     pub turns: Vec<Turn>,
 }
 
@@ -105,6 +123,13 @@ pub fn parse(bytes: &[u8]) -> Transcript {
         match rec.kind.as_str() {
             "ai-title" => t.title = rec.ai_title.unwrap_or(t.title),
             "custom-title" => custom_title = rec.custom_title.or(custom_title),
+            "pr-link" => {
+                let number = rec.pr_number.map(|n| n.to_string()).unwrap_or_default();
+                let pr = [rec.pr_repository.unwrap_or_default(), number, rec.pr_url.unwrap_or_default()].join(" ");
+                if !pr.trim().is_empty() && !t.prs.contains(&pr) {
+                    t.prs.push(pr);
+                }
+            }
             "user" | "assistant" => {
                 let Some(msg) = rec.message else { continue };
                 // A compaction summary retells turns that are indexed already, in this
@@ -119,10 +144,7 @@ pub fn parse(bytes: &[u8]) -> Transcript {
                 // prompt that was typed starts a new one.
                 let is_prompt = is_user && !is_meta && !msg.content.has_tool_result();
                 if is_prompt || t.turns.is_empty() {
-                    t.turns.push(Turn {
-                        ts: rec.timestamp.unwrap_or_default(),
-                        text: String::new(),
-                    });
+                    t.turns.push(Turn { ts: rec.timestamp.unwrap_or_default(), ..Turn::default() });
                 }
                 let who = match (is_user, is_meta) {
                     (true, true) => "META",
@@ -130,7 +152,10 @@ pub fn parse(bytes: &[u8]) -> Transcript {
                     (false, _) => "CLAUDE",
                 };
                 let turn = t.turns.last_mut().expect("pushed above");
-                render(who, &msg.content, &mut turn.text);
+                if turn.branch.is_empty() {
+                    turn.branch = rec.git_branch.unwrap_or_default();
+                }
+                render(who, &msg.content, turn);
             }
             _ => {}
         }
@@ -164,7 +189,11 @@ impl Content {
     }
 }
 
-fn render(who: &str, content: &Content, out: &mut String) {
+/// The keys of a tool's input that name the file it works on.
+const FILE_KEYS: &[&str] = &["file_path", "notebook_path"];
+
+fn render(who: &str, content: &Content, turn: &mut Turn) {
+    let out = &mut turn.text;
     match content {
         Content::Text(s) => push(out, who, s, TEXT_CAP),
         Content::Blocks(blocks) => {
@@ -173,7 +202,15 @@ fn render(who: &str, content: &Content, out: &mut String) {
                     Block::Text { text } => push(out, who, text, TEXT_CAP),
                     Block::Thinking { thinking } => push(out, "THINKING", thinking, TEXT_CAP),
                     Block::ToolUse { name, input } => {
-                        push(out, &format!("TOOL {name}"), &summarize(input), TOOL_CAP)
+                        push(out, &format!("TOOL {name}"), &summarize(input), TOOL_CAP);
+                        if !turn.tools.contains(name) {
+                            turn.tools.push(name.clone());
+                        }
+                        for file in FILE_KEYS.iter().filter_map(|key| input.get(key)?.as_str()) {
+                            if !turn.files.iter().any(|f| f == file) {
+                                turn.files.push(file.to_string());
+                            }
+                        }
                     }
                     Block::ToolResult { content } => {
                         push(out, "RESULT", &result_text(content), RESULT_CAP)
@@ -318,6 +355,27 @@ mod tests {
         let t = parse(jsonl.as_bytes());
         assert_eq!(t.turns.len(), 1);
         assert_eq!(t.turns[0].text, "META: continue the setup\nCLAUDE: on it\n");
+    }
+
+    #[test]
+    fn notes_the_files_tools_branch_and_pull_requests() {
+        let jsonl = concat!(
+            r#"{"type":"user","gitBranch":"feat/login","message":{"content":"fix the login"}}"#,
+            "\n",
+            r#"{"type":"assistant","gitBranch":"feat/login","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/w/src/auth.rs"}},{"type":"tool_use","name":"Edit","input":{"file_path":"/w/src/auth.rs","old_string":"a","new_string":"b"}},{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            "\n",
+            r#"{"type":"pr-link","prNumber":12,"prUrl":"https://github.com/o/r/pull/12","prRepository":"o/r"}"#,
+            "\n",
+            r#"{"type":"user","gitBranch":"main","message":{"content":"thanks"}}"#,
+            "\n",
+        );
+        let t = parse(jsonl.as_bytes());
+        assert_eq!(t.prs, ["o/r 12 https://github.com/o/r/pull/12"]);
+        assert_eq!(t.turns[0].files, ["/w/src/auth.rs"]);
+        assert_eq!(t.turns[0].tools, ["Read", "Edit", "Bash"]);
+        assert_eq!(t.turns[0].branch, "feat/login");
+        assert_eq!(t.turns[1].branch, "main");
+        assert!(t.turns[1].files.is_empty() && t.turns[1].tools.is_empty());
     }
 
     #[test]
