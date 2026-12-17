@@ -113,16 +113,18 @@ pub fn parse(bytes: &[u8]) -> Transcript {
                     continue;
                 }
                 let is_user = rec.kind == "user";
+                // Not every injected record is flagged: some are known by how they open.
+                let is_meta = is_user && (rec.is_meta || msg.content.is_injected());
                 // What Claude Code injects mid-session belongs to the turn it lands in. Only a
                 // prompt that was typed starts a new one.
-                let is_prompt = is_user && !rec.is_meta && !msg.content.has_tool_result();
+                let is_prompt = is_user && !is_meta && !msg.content.has_tool_result();
                 if is_prompt || t.turns.is_empty() {
                     t.turns.push(Turn {
                         ts: rec.timestamp.unwrap_or_default(),
                         text: String::new(),
                     });
                 }
-                let who = match (is_user, rec.is_meta) {
+                let who = match (is_user, is_meta) {
                     (true, true) => "META",
                     (true, false) => "USER",
                     (false, _) => "CLAUDE",
@@ -139,7 +141,24 @@ pub fn parse(bytes: &[u8]) -> Transcript {
     t
 }
 
+/// How a user record opens when Claude Code wrote it: a reminder, a background task's
+/// result, the output of a local command. A `<command-name>` record is not one of them: it
+/// is the slash command the user typed.
+const INJECTED: &[&str] =
+    &["<system-reminder>", "<task-notification>", "<local-command-stdout>", "<local-command-caveat>", "Caveat: "];
+
 impl Content {
+    fn is_injected(&self) -> bool {
+        let text = match self {
+            Content::Text(s) => s.as_str(),
+            Content::Blocks(blocks) => match blocks.first() {
+                Some(Block::Text { text }) => text.as_str(),
+                _ => return false,
+            },
+        };
+        INJECTED.iter().any(|open| text.trim_start().starts_with(open))
+    }
+
     fn has_tool_result(&self) -> bool {
         matches!(self, Content::Blocks(bs) if bs.iter().any(|b| matches!(b, Block::ToolResult { .. })))
     }
@@ -274,6 +293,8 @@ mod tests {
             "\n",
             r#"{"type":"user","isCompactSummary":true,"timestamp":"t3","message":{"content":"This session is being continued: the build was fixed"}}"#,
             "\n",
+            r#"{"type":"user","timestamp":"t3","message":{"content":[{"type":"text","text":"<task-notification>build finished</task-notification>"}]}}"#,
+            "\n",
             r#"{"type":"user","timestamp":"t4","message":{"content":"now the tests"}}"#,
             "\n",
         );
@@ -281,7 +302,7 @@ mod tests {
         assert_eq!(t.turns.len(), 2);
         assert_eq!(
             t.turns[0].text,
-            "USER: fix the build\nMETA: <system-reminder>be brief</system-reminder>\nCLAUDE: done\n"
+            "USER: fix the build\nMETA: <system-reminder>be brief</system-reminder>\nCLAUDE: done\nMETA: <task-notification>build finished</task-notification>\n"
         );
         assert_eq!((t.turns[1].ts.as_str(), t.turns[1].text.as_str()), ("t4", "USER: now the tests\n"));
     }

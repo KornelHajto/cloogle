@@ -26,7 +26,8 @@ Builds on Linux, macOS and Windows.
 ## Usage
 
 ```
-cloogle [search] <query...> [-p <project>] [-n <limit>]
+cloogle [search] <query...> [-p <project>] [-n <limit>] [--since <when>] [--sort date]
+                           [--per-session <n>] [--json]
 cloogle show <session>          list a session's turns
 cloogle show <session>:<turn>   print one turn
 cloogle index                   rebuild the index from scratch
@@ -34,6 +35,12 @@ cloogle index                   rebuild the index from scratch
 
 - `<session>` is any unique prefix of a session (or subagent) id.
 - `-p my-app` keeps turns whose working directory contains those words.
+- `--since 7d` keeps turns from the last week: `12h`, `7d`, `2w`, or a date like `2026-11-03`.
+- `--sort date` lists the newest matches first, instead of the best.
+- At most 3 turns of one session are shown, so a long session does not fill the results;
+  `--per-session 0` lifts the cap.
+- `--json` prints one JSON object per result, one per line: `id`, `session`, `turn`, `ts`,
+  `cwd`, `title`, `prompt_only`, `path`, `score`, `snippet`. `show` takes `--json` too.
 - Run inside Claude Code, the current session (`$CLAUDE_CODE_SESSION_ID`) is left out of
   results, since it would match its own query. It is not re-indexed while it runs either; the
   next search from anywhere else catches it up.
@@ -52,7 +59,9 @@ cloogle index                   rebuild the index from scratch
   matches its prefix extensions (`cert` → `certificate`) and typos (1 edit from 4 letters,
   2 from 8; a transposition is one edit), scored lower. Both are found by walking the term
   dictionary's FST, with a range scan and a Levenshtein automaton, not by scanning every term.
-  Turns matching every word come before turns matching some.
+  Turns matching every word come before turns matching some. A session's title is matched
+  the same way and counts double. A recent turn scores up to 20% more than an old one (the
+  bonus halves every 30 days): enough to put the newer of two equal matches first.
 - **Snippets.** The shown window is the one covering the most different query words (a
   sliding window over the matches), not the one repeating one word most. The tokenizer scans
   bytes with an ASCII fast path and allocates nothing per token, and the hits' snippets are
