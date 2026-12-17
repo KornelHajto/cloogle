@@ -1,8 +1,9 @@
 //! Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) turned into turns of plain text.
 //!
 //! A turn is one user prompt plus everything that follows it (replies, tool calls, tool results)
-//! until the next prompt. The same rendering is used for indexing and for display, so what you
-//! search is what you see.
+//! until the next prompt. What Claude Code injects as a user record (`isMeta`) stays in the turn
+//! it lands in, and compaction summaries (`isCompactSummary`) are left out. The same rendering
+//! is used for indexing and for display, so what you search is what you see.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,6 +23,13 @@ struct Record {
     ai_title: Option<String>,
     #[serde(rename = "customTitle")]
     custom_title: Option<String>,
+    /// A user record written by Claude Code, not typed: a system reminder, a command caveat,
+    /// an attached image's path.
+    #[serde(rename = "isMeta", default)]
+    is_meta: bool,
+    /// The summary that replaces the conversation so far when the context is compacted.
+    #[serde(rename = "isCompactSummary", default)]
+    is_compact_summary: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,25 +97,38 @@ pub fn parse(bytes: &[u8]) -> Transcript {
         let Ok(rec) = serde_json::from_slice::<Record>(line) else {
             continue;
         };
-        if t.cwd.is_empty() {
-            if let Some(cwd) = rec.cwd {
-                t.cwd = cwd;
-            }
+        if t.cwd.is_empty()
+            && let Some(cwd) = rec.cwd
+        {
+            t.cwd = cwd;
         }
         match rec.kind.as_str() {
             "ai-title" => t.title = rec.ai_title.unwrap_or(t.title),
             "custom-title" => custom_title = rec.custom_title.or(custom_title),
             "user" | "assistant" => {
                 let Some(msg) = rec.message else { continue };
+                // A compaction summary retells turns that are indexed already, in this
+                // transcript or the one it continues: it would only add a second, vaguer hit.
+                if rec.is_compact_summary {
+                    continue;
+                }
                 let is_user = rec.kind == "user";
-                if (is_user && !msg.content.has_tool_result()) || t.turns.is_empty() {
+                // What Claude Code injects mid-session belongs to the turn it lands in. Only a
+                // prompt that was typed starts a new one.
+                let is_prompt = is_user && !rec.is_meta && !msg.content.has_tool_result();
+                if is_prompt || t.turns.is_empty() {
                     t.turns.push(Turn {
                         ts: rec.timestamp.unwrap_or_default(),
                         text: String::new(),
                     });
                 }
+                let who = match (is_user, rec.is_meta) {
+                    (true, true) => "META",
+                    (true, false) => "USER",
+                    (false, _) => "CLAUDE",
+                };
                 let turn = t.turns.last_mut().expect("pushed above");
-                render(is_user, &msg.content, &mut turn.text);
+                render(who, &msg.content, &mut turn.text);
             }
             _ => {}
         }
@@ -124,8 +145,7 @@ impl Content {
     }
 }
 
-fn render(is_user: bool, content: &Content, out: &mut String) {
-    let who = if is_user { "USER" } else { "CLAUDE" };
+fn render(who: &str, content: &Content, out: &mut String) {
     match content {
         Content::Text(s) => push(out, who, s, TEXT_CAP),
         Content::Blocks(blocks) => {
@@ -241,6 +261,42 @@ mod tests {
             "USER: fix the ByteBuddy crash\nTOOL Bash: mvn test\nRESULT: BUILD FAILURE\n"
         );
         assert_eq!(t.turns[1].ts, "t2");
+    }
+
+    #[test]
+    fn injected_records_do_not_start_turns_and_compaction_summaries_are_dropped() {
+        let jsonl = concat!(
+            r#"{"type":"user","timestamp":"t1","message":{"content":"fix the build"}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"timestamp":"t2","message":{"content":"<system-reminder>be brief</system-reminder>"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#,
+            "\n",
+            r#"{"type":"user","isCompactSummary":true,"timestamp":"t3","message":{"content":"This session is being continued: the build was fixed"}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"t4","message":{"content":"now the tests"}}"#,
+            "\n",
+        );
+        let t = parse(jsonl.as_bytes());
+        assert_eq!(t.turns.len(), 2);
+        assert_eq!(
+            t.turns[0].text,
+            "USER: fix the build\nMETA: <system-reminder>be brief</system-reminder>\nCLAUDE: done\n"
+        );
+        assert_eq!((t.turns[1].ts.as_str(), t.turns[1].text.as_str()), ("t4", "USER: now the tests\n"));
+    }
+
+    #[test]
+    fn an_injected_prompt_that_opens_a_session_is_its_first_turn() {
+        let jsonl = concat!(
+            r#"{"type":"user","isMeta":true,"timestamp":"t1","message":{"content":"continue the setup"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"on it"}]}}"#,
+            "\n",
+        );
+        let t = parse(jsonl.as_bytes());
+        assert_eq!(t.turns.len(), 1);
+        assert_eq!(t.turns[0].text, "META: continue the setup\nCLAUDE: on it\n");
     }
 
     #[test]

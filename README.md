@@ -21,6 +21,8 @@ $ cloogle show 0a1b2c3d:10     # print that turn in full
 cargo install --path .
 ```
 
+Builds on Linux, macOS and Windows.
+
 ## Usage
 
 ```
@@ -40,6 +42,8 @@ cloogle index                   rebuild the index from scratch
 
 - **Unit of search: a turn.** One user prompt and everything until the next one: replies,
   tool calls (as their inputs) and tool results (first and last 1 KB, where errors are).
+  What Claude Code injects mid-session (system reminders, command caveats) stays in the turn
+  it lands in, and compaction summaries are left out: they retell turns already indexed.
 - **Tokenizer for identifiers.** Lowercased runs of letters and digits, also split at
   camelCase and letter/digit boundaries (`ByteBuddy` → `bytebuddy byte buddy`). Words joined
   by `_ - .` are also kept whole (`load_config.yaml`, `proj-123`, `1.4.6`), so an exact
@@ -62,7 +66,8 @@ cloogle index                   rebuild the index from scratch
 - **Always fresh.** A manifest records each transcript's mtime and size. Every run
   re-indexes only what changed, normally just the session in progress.
 
-The index lives in `~/.cache/cloogle` (mode 0700). It holds transcript text, which can
+The index lives in `$XDG_CACHE_HOME/cloogle`: by default `~/.cache/cloogle` (mode 0700), on
+Windows `%LOCALAPPDATA%\cloogle`. It holds transcript text, which can
 include secrets, so keep it local. This repo must never contain transcripts or index files;
 tests use synthetic data.
 
