@@ -26,6 +26,8 @@ pub struct Session {
     pub path: String,
     pub cwd: String,
     pub title: String,
+    #[serde(default)]
+    pub prs: Vec<String>,
     pub turns: Vec<Turn>,
 }
 
@@ -34,6 +36,12 @@ pub struct Turn {
     pub turn: u64,
     pub ts: String,
     pub text: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub branch: String,
 }
 
 /// Archiving is on unless `CLOOGLE_ARCHIVE=0`.
@@ -49,6 +57,9 @@ pub fn save<'a>(index: &Index, paths: impl IntoIterator<Item = &'a str>, dir: &P
     let field = |name: &str| schema.get_field(name);
     let (path_field, turn, cwd, title, ts, text) =
         (field("path")?, field("turn")?, field("cwd")?, field("title")?, field("ts")?, field("text")?);
+    // Newer fields, which an index from an older cloogle does not have.
+    let (files, tools, branch, pr) =
+        (field("files").ok(), field("tools").ok(), field("branch").ok(), field("pr").ok());
     let searcher = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?.searcher();
     let mut saved = 0;
     for path in paths {
@@ -59,16 +70,23 @@ pub fn save<'a>(index: &Index, paths: impl IntoIterator<Item = &'a str>, dir: &P
             path: path.to_string(),
             cwd: String::new(),
             title: String::new(),
+            prs: Vec::new(),
             turns: Vec::new(),
         };
         for (_, address) in searcher.search(&query, &TopDocs::with_limit(1_000_000).order_by_score())? {
             let doc: TantivyDocument = searcher.doc(address)?;
             let str = |f| doc.get_first(f).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            (kept.cwd, kept.title) = (str(cwd), str(title));
+            let all = |f: Option<_>| -> Vec<String> {
+                f.map(|f| doc.get_all(f).filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default()
+            };
+            (kept.cwd, kept.title, kept.prs) = (str(cwd), str(title), all(pr));
             kept.turns.push(Turn {
                 turn: doc.get_first(turn).and_then(|v| v.as_u64()).unwrap_or_default(),
                 ts: str(ts),
                 text: str(text),
+                files: all(files),
+                tools: all(tools),
+                branch: all(branch).pop().unwrap_or_default(),
             });
         }
         if kept.turns.is_empty() {

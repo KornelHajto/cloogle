@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::index::{Options, Result, Store};
-use crate::{json as out, time};
+use crate::{json as out, query, time};
 
 /// Answered when the client names no protocol version of its own.
 const PROTOCOL: &str = "2025-06-18";
@@ -24,7 +24,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 
 const INSTRUCTIONS: &str = "Search the user's past Claude Code sessions on this machine. Use \
 search_sessions when the user refers to earlier work (\"like we did last week\", \"how did I fix \
-X\") or when a problem may have been solved before; then get_session with a hit's session and \
+X\", \"which session touched this file\") or when a problem may have been solved before; then get_session with a hit's session and \
 turn to read how it went.";
 
 /// Serves until stdin closes. `current` is the session this server runs in, left out of the
@@ -96,14 +96,17 @@ the user's prompts are left.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Words to look for: error messages, identifiers, file names, topics." },
+                    "query": { "type": "string", "description": "Words to look for: error messages, identifiers, file names, topics. May hold filters too, or only filters: file:auth.rs branch:feat/x tool:bash pr:123 after:7d before:2026-11-03 -word. Without words the newest turns the filters keep are returned." },
+                    "file": { "type": "string", "description": "Keep turns whose tool calls read or wrote this file: a name or the end of a path, e.g. auth.rs or src/auth.rs." },
+                    "branch": { "type": "string", "description": "Keep turns that ran on this git branch." },
+                    "tool": { "type": "string", "description": "Keep turns that called this tool, e.g. Bash, Edit, or an MCP server's name." },
                     "project": { "type": "string", "description": "Keep turns whose working directory contains all these words, e.g. a repository name." },
                     "since": { "type": "string", "description": "Keep turns from then on: an age (12h, 7d, 2w) or a date (2026-11-03)." },
                     "sort": { "type": "string", "enum": ["score", "date"], "description": "score (default): best first. date: newest first." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "How many turns to return (default 10)." },
                     "per_session": { "type": "integer", "minimum": 0, "description": "At most this many turns of one session (default 3, 0 for no cap)." }
                 },
-                "required": ["query"]
+                "required": []
             }
         },
         {
@@ -129,8 +132,16 @@ fn call(store: &mut Store, config: &Path, current: Option<&str>, name: &str, arg
     store.sync(config, current)?;
     match name {
         "search_sessions" => {
-            let query = text("query").ok_or("query is required")?;
-            let mut opts = Options { project: text("project"), exclude: current, ..Options::default() };
+            let now = time::now();
+            let mut parsed = query::parse(text("query").unwrap_or_default(), now)?;
+            parsed.filters.file.extend(text("file").map(str::to_string));
+            parsed.filters.branch.extend(text("branch").map(str::to_string));
+            parsed.filters.tool.extend(text("tool").map(str::to_string));
+            if parsed.words.is_empty() && parsed.filters.is_empty() && parsed.since.is_none() && text("since").is_none() {
+                return Err("give a query, or a filter: file, branch, tool or since".into());
+            }
+            let mut opts =
+                Options { project: text("project"), exclude: current, since: parsed.since, ..Options::default() };
             if let Some(limit) = number("limit") {
                 opts.limit = limit.clamp(1, MAX_LIMIT) as usize;
             }
@@ -138,11 +149,12 @@ fn call(store: &mut Store, config: &Path, current: Option<&str>, name: &str, arg
                 opts.per_session = per_session as usize;
             }
             if let Some(since) = text("since") {
-                let from = time::since(since, time::now());
+                let from = time::since(since, now);
                 opts.since = Some(from.ok_or_else(|| format!("bad since {since:?}: use 12h, 7d, 2w or 2026-11-03"))?);
             }
             opts.by_date = text("sort") == Some("date");
-            let found = store.search(query, &opts)?;
+            opts.filters = parsed.filters;
+            let found = store.search(&parsed.words, &opts)?;
             let hits: Vec<Value> = found.hits.iter().map(out::hit).collect();
             Ok(json!({ "hits": hits, "held_back_by_per_session": found.held_back }))
         }

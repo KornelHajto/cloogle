@@ -42,7 +42,33 @@ cloogle mcp                     serve searches to Claude (see below)
 - At most 3 turns of one session are shown, so a long session does not fill the results;
   `--per-session 0` lifts the cap.
 - `--json` prints one JSON object per result, one per line: `id`, `session`, `turn`, `ts`,
-  `cwd`, `title`, `prompt_only`, `path`, `score`, `snippet`. `show` takes `--json` too.
+  `cwd`, `title`, `branch`, `files`, `tools`, `prompt_only`, `archived`, `path`, `score`,
+  `snippet`. `show` takes `--json` too.
+
+### Filters
+
+Filters are written in the query, next to its words:
+
+```
+cloogle login bug file:auth.rs           # turns that read or wrote auth.rs
+cloogle flaky test branch:feat/login     # turns that ran on that git branch
+cloogle tool:bash -docker after:7d       # called Bash, no "docker", last week
+cloogle pr:123                           # the session linked to pull request 123
+cloogle file:src/auth.rs                 # no words: the newest turns that touched it
+```
+
+| Filter | Keeps turns |
+|---|---|
+| `file:<name or end of path>` | whose tool calls read or wrote that file |
+| `branch:<name>` | that ran on that git branch |
+| `tool:<name>` | that called that tool (`bash`, `edit`, an MCP server's name) |
+| `pr:<number, owner/repo or URL>` | of a session linked to that pull request |
+| `after:<when>`, `before:<when>` | of that time: `12h`, `7d`, `2w` or a date |
+| `-<word>` | without that word |
+
+A filter's value is split into words like any text, and the turn must have them all, so
+`file:auth.rs` finds `/home/me/app/src/auth.rs`. Anything else with a colon (`std::fs`, a URL)
+and `--flags` are searched as words.
 - Run inside Claude Code, the current session (`$CLAUDE_CODE_SESSION_ID`) is left out of
   results, since it would match its own query. It is not re-indexed while it runs either; the
   next search from anywhere else catches it up.
