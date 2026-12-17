@@ -5,36 +5,40 @@
 //! the session in progress. The manifest is written only after the index commit, so a crash in
 //! between just re-indexes those files again.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
+use tantivy::columnar::Column;
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STORED,
+    STRING,
 };
 use tantivy::tokenizer::TextAnalyzer;
 use tantivy::{
-    doc, DocAddress, Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, TantivyError,
-    Term,
+    doc, DocAddress, Index, IndexWriter, Order, ReloadPolicy, Searcher, TantivyDocument,
+    TantivyError, Term,
 };
 
 use crate::history;
 use crate::snippet::{self, Match};
+use crate::time;
 use crate::tokenize::{self, IdentTokenizer};
 use crate::transcript;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Bump when the schema or what goes into a turn changes: the index is then rebuilt.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const WRITER_HEAP: usize = 256 << 20;
 const TITLE_BOOST: f32 = 2.0;
 const PREFIX_BOOST: f32 = 0.7;
@@ -42,6 +46,16 @@ const TYPO_BOOST: f32 = 0.5;
 /// Fuzzy and prefix variants searched per query word, besides the word itself.
 const MAX_EXPANSIONS: usize = 16;
 const SNIPPET_CHARS: usize = 240;
+/// A turn from right now scores this much more than an old one, and half of it less with every
+/// half-life: enough to order near-equal matches newest first, not to beat a better match.
+const RECENCY_BOOST: f32 = 0.2;
+const RECENCY_HALF_LIFE_DAYS: f32 = 30.0;
+/// Matches looked at per result wanted, so the recency boost and the per-session cap have
+/// something to choose from.
+const POOL_FACTOR: usize = 5;
+const MIN_POOL: usize = 50;
+const WHEN: &str = "when";
+const SESSION_KEY: &str = "skey";
 
 struct Fields {
     path: Field,
@@ -54,6 +68,10 @@ struct Fields {
     text: Field,
     /// "history" for a prompt kept only in the prompt history; unset for transcript turns.
     source: Field,
+    /// `ts` as seconds since the epoch, 0 when unknown: to filter and rank by age.
+    when: Field,
+    /// A hash of `session`: to count hits per session without loading them.
+    session_key: Field,
 }
 
 const HISTORY: &str = "history";
@@ -77,6 +95,8 @@ fn schema() -> (Schema, Fields) {
         ts: b.add_text_field("ts", STORED),
         text: b.add_text_field("text", ident),
         source: b.add_text_field("source", STORED),
+        when: b.add_u64_field(WHEN, FAST | INDEXED),
+        session_key: b.add_u64_field(SESSION_KEY, FAST),
     };
     (b.build(), f)
 }
@@ -108,8 +128,43 @@ pub struct Store {
     manifest: Manifest,
 }
 
+/// What to search for besides the query words.
+pub struct Options<'a> {
+    /// Keep turns whose working directory has all these words.
+    pub project: Option<&'a str>,
+    /// Drop this session: the one doing the search.
+    pub exclude: Option<&'a str>,
+    pub limit: usize,
+    /// Keep turns from this moment on, in seconds since the epoch.
+    pub since: Option<u64>,
+    /// Newest first, instead of best first.
+    pub by_date: bool,
+    /// At most this many turns of one session, so that one long session does not fill the
+    /// results; 0 for no cap.
+    pub per_session: usize,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options { project: None, exclude: None, limit: 10, since: None, by_date: false, per_session: 3 }
+    }
+}
+
+#[derive(Default)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// Matches left out by `Options::per_session`, among those looked at.
+    pub held_back: usize,
+}
+
 pub struct Hit {
     pub id: String,
+    pub session: String,
+    pub turn: u64,
+    /// The transcript, or the prompt history for a prompt-only hit.
+    pub path: String,
+    /// BM25 with the recency boost; 0 when sorted by date.
+    pub score: f32,
     /// Only the prompt survives: the session's transcript was deleted.
     pub prompt_only: bool,
     pub cwd: String,
@@ -293,6 +348,8 @@ impl Store {
             f.ts => p.ts.as_str(),
             f.text => p.text.as_str(),
             f.source => HISTORY,
+            f.when => time::epoch_secs(&p.ts).unwrap_or(0),
+            f.session_key => session_key(&p.session),
         ))?;
         Ok(())
     }
@@ -316,6 +373,8 @@ impl Store {
                 f.turn => i as u64,
                 f.cwd => t.cwd.as_str(),
                 f.title => title.as_str(),
+                f.when => time::epoch_secs(&turn.ts).unwrap_or(0),
+                f.session_key => session_key(&stem),
                 f.ts => turn.ts,
                 f.text => turn.text,
             ))?;
@@ -343,32 +402,36 @@ impl Store {
     }
 
     /// Turns matching every query word come first, then turns matching some of them. Each word
-    /// also matches its prefix extensions and near typos, scored lower. `project` keeps turns
-    /// whose cwd has all its words; `exclude` drops one session (the one searching).
-    pub fn search(
-        &self,
-        query: &str,
-        project: Option<&str>,
-        exclude: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<Hit>> {
+    /// also matches its prefix extensions and near typos, scored lower. Within each group the
+    /// best match comes first, a recent turn a little ahead of an equal old one, or the newest
+    /// when `opts.by_date`.
+    pub fn search(&self, query: &str, opts: &Options) -> Result<Found> {
         let searcher = self.searcher()?;
         let words = words(query);
         if words.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Found::default());
         }
         let expansions = words
             .iter()
             .map(|w| expand(&searcher, self.f.text, w))
             .collect::<Result<Vec<_>>>()?;
+        // Titles have their own, much smaller, vocabulary: a word of a title need not be in any text.
+        let in_titles = words
+            .iter()
+            .map(|w| expand(&searcher, self.f.title, w))
+            .collect::<Result<Vec<_>>>()?;
         let groups: Vec<Box<dyn Query>> =
-            words.iter().zip(&expansions).map(|(w, terms)| self.word_query(w, terms)).collect();
-        let filter: Vec<(Occur, Box<dyn Query>)> = words_of(project)
+            expansions.iter().zip(&in_titles).map(|(text, title)| self.word_query(text, title)).collect();
+        let filter: Vec<(Occur, Box<dyn Query>)> = words_of(opts.project)
             .into_iter()
             .map(|w| (Occur::Must, term_query(self.f.cwd, &w)))
-            .chain(exclude.map(|id| {
+            .chain(opts.exclude.map(|id| {
                 let q = TermQuery::new(Term::from_field_text(self.f.session, id), IndexRecordOption::Basic);
                 (Occur::MustNot, Box::new(q) as Box<dyn Query>)
+            }))
+            .chain(opts.since.map(|since| {
+                let from = Bound::Included(Term::from_field_u64(self.f.when, since));
+                (Occur::Must, Box::new(RangeQuery::new(from, Bound::Unbounded)) as Box<dyn Query>)
             }))
             .collect();
 
@@ -380,16 +443,52 @@ impl Store {
             std::iter::once((Occur::Must, Box::new(some_words) as Box<dyn Query>)).chain(filter).collect(),
         );
 
-        let mut hits: Vec<DocAddress> = searcher
-            .search(&every, &TopDocs::with_limit(limit).order_by_score())?
-            .into_iter()
-            .map(|(_, a)| a)
-            .collect();
-        if hits.len() < limit {
-            for (_, a) in searcher.search(&some, &TopDocs::with_limit(limit).order_by_score())? {
-                if hits.len() < limit && !hits.contains(&a) {
-                    hits.push(a);
+        // More matches than wanted are fetched, re-ranked by age, and thinned to a few per
+        // session. Age and session come from fast fields: no document is loaded for this.
+        let pool = opts.limit.saturating_mul(POOL_FACTOR).max(MIN_POOL);
+        let now = time::now();
+        let mut columns: HashMap<u32, (Column<u64>, Column<u64>)> = HashMap::new();
+        let mut per_session: HashMap<u64, usize> = HashMap::new();
+        let mut chosen: Vec<(DocAddress, f32)> = Vec::new();
+        let mut held_back: HashSet<DocAddress> = HashSet::new();
+        for query in [&every, &some] {
+            if chosen.len() >= opts.limit {
+                break;
+            }
+            let found: Vec<(f32, DocAddress)> = if opts.by_date {
+                let newest = TopDocs::with_limit(pool).order_by_u64_field(WHEN, Order::Desc);
+                searcher.search(query, &newest)?.into_iter().map(|(_, a)| (0.0, a)).collect()
+            } else {
+                searcher.search(query, &TopDocs::with_limit(pool).order_by_score())?
+            };
+            let mut ranked = Vec::with_capacity(found.len());
+            for (score, a) in found {
+                if let Entry::Vacant(slot) = columns.entry(a.segment_ord) {
+                    let fast = searcher.segment_reader(a.segment_ord).fast_fields();
+                    slot.insert((fast.u64(WHEN)?, fast.u64(SESSION_KEY)?));
                 }
+                let (when, session) = &columns[&a.segment_ord];
+                let when = when.first(a.doc_id).unwrap_or(0);
+                let score = if opts.by_date { score } else { score * recency(now, when) };
+                ranked.push((score, session.first(a.doc_id).unwrap_or(0), a));
+            }
+            if !opts.by_date {
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            for (score, session, a) in ranked {
+                if chosen.len() >= opts.limit {
+                    break;
+                }
+                if chosen.iter().any(|(c, _)| *c == a) {
+                    continue;
+                }
+                let count = per_session.entry(session).or_default();
+                if opts.per_session > 0 && *count >= opts.per_session {
+                    held_back.insert(a);
+                    continue;
+                }
+                *count += 1;
+                chosen.push((a, score));
             }
         }
 
@@ -400,21 +499,44 @@ impl Store {
                 terms.entry(term).or_insert(Match { word, boost });
             }
         }
-        // Each hit's snippet scans its whole turn, which can be hundreds of KB: one thread each.
+        // Each hit's snippet scans its whole turn, which can be hundreds of KB: the hits are
+        // shared out over the cores, one thread each for the usual ten.
         let (searcher, terms) = (&searcher, &terms);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let share = chosen.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
-            let workers: Vec<_> =
-                hits.into_iter().map(|a| s.spawn(move || self.hit(searcher, terms, a))).collect();
-            workers.into_iter().map(|w| w.join().expect("snippet thread panicked")).collect()
+            let workers: Vec<_> = chosen
+                .chunks(share)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter().map(|&(a, score)| self.hit(searcher, terms, a, score)).collect::<Result<Vec<Hit>>>()
+                    })
+                })
+                .collect();
+            let mut hits = Vec::with_capacity(chosen.len());
+            for worker in workers {
+                hits.extend(worker.join().expect("snippet thread panicked")?);
+            }
+            Ok(Found { hits, held_back: held_back.len() })
         })
     }
 
-    fn hit(&self, searcher: &Searcher, terms: &HashMap<String, Match>, a: DocAddress) -> Result<Hit> {
+    fn hit(
+        &self,
+        searcher: &Searcher,
+        terms: &HashMap<String, Match>,
+        a: DocAddress,
+        score: f32,
+    ) -> Result<Hit> {
         let doc: TantivyDocument = searcher.doc(a)?;
         let text = doc.get_first(self.f.text).and_then(|v| v.as_str()).unwrap_or_default();
         let snippet = snippet::snippet(text, terms, SNIPPET_CHARS);
         Ok(Hit {
             id: self.str(&doc, self.f.id),
+            session: self.str(&doc, self.f.session),
+            turn: doc.get_first(self.f.turn).and_then(|v| v.as_u64()).unwrap_or_default(),
+            path: self.str(&doc, self.f.path),
+            score,
             prompt_only: self.str(&doc, self.f.source) == HISTORY,
             cwd: self.str(&doc, self.f.cwd),
             title: self.str(&doc, self.f.title),
@@ -424,14 +546,12 @@ impl Store {
         })
     }
 
-    /// The word's terms in the text, or the word itself in the title.
-    fn word_query(&self, word: &str, terms: &[(String, f32)]) -> Box<dyn Query> {
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = terms
-            .iter()
-            .map(|(term, boost)| (Occur::Should, boosted(term_query(self.f.text, term), *boost)))
-            .collect();
-        clauses.push((Occur::Should, boosted(term_query(self.f.title, word), TITLE_BOOST)));
-        Box::new(BooleanQuery::new(clauses))
+    /// The word's terms (itself, its prefix extensions and typos) in the text or in the title.
+    fn word_query(&self, text: &[(String, f32)], title: &[(String, f32)]) -> Box<dyn Query> {
+        let in_text = text.iter().map(|(term, boost)| boosted(term_query(self.f.text, term), *boost));
+        let in_title =
+            title.iter().map(|(term, boost)| boosted(term_query(self.f.title, term), *boost * TITLE_BOOST));
+        Box::new(BooleanQuery::new(in_text.chain(in_title).map(|q| (Occur::Should, q)).collect()))
     }
 
     /// The session or subagent whose id starts with `prefix`.
@@ -479,6 +599,20 @@ impl Store {
     fn str(&self, doc: &TantivyDocument, field: Field) -> String {
         doc.get_first(field).and_then(|v| v.as_str()).unwrap_or_default().to_string()
     }
+}
+
+/// 1 for a turn of unknown or great age, up to 1 + RECENCY_BOOST for one from right now.
+fn recency(now: u64, when: u64) -> f32 {
+    if when == 0 {
+        return 1.0;
+    }
+    let age_days = now.saturating_sub(when) as f32 / 86_400.0;
+    1.0 + RECENCY_BOOST * 0.5f32.powf(age_days / RECENCY_HALF_LIFE_DAYS)
+}
+
+/// FNV-1a: the same for a session on every run, unlike the standard hasher by contract.
+fn session_key(session: &str) -> u64 {
+    session.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -602,6 +736,10 @@ fn expand(searcher: &Searcher, field: Field, word: &str) -> Result<Vec<(String, 
 mod tests {
     use super::*;
 
+    fn find(store: &Store, query: &str, project: Option<&str>, exclude: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+        Ok(store.search(query, &Options { project, exclude, limit, ..Options::default() })?.hits)
+    }
+
     #[test]
     fn indexes_searches_and_resyncs() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("cloogle-test-{}", std::process::id()));
@@ -618,11 +756,11 @@ mod tests {
         assert_eq!(store.sync(&tmp, None)?, 2);
         assert_eq!(store.sync(&tmp, None)?, 0);
 
-        let hits = store.search("bytebudy java", None, None, 5)?; // typo
+        let hits = find(&store, "bytebudy java", None, None, 5)?; // typo
         assert_eq!(hits[0].id, "s1:0");
-        assert_eq!(store.search("cert", None, None, 5)?[0].title, "subagent of s1"); // prefix
-        assert!(store.search("buddy", Some("other-project"), None, 5)?.is_empty());
-        assert!(store.search("buddy", None, Some("s1"), 5)?.is_empty());
+        assert_eq!(find(&store, "cert", None, None, 5)?[0].title, "subagent of s1"); // prefix
+        assert!(find(&store, "buddy", Some("other-project"), None, 5)?.is_empty());
+        assert!(find(&store, "buddy", None, Some("s1"), 5)?.is_empty());
         assert_eq!(store.resolve("agent")?, "agent-a1");
 
         // An appended prompt becomes a new turn; a deleted file leaves the index.
@@ -635,10 +773,10 @@ mod tests {
         // The session doing the search is not re-indexed while it runs, but is caught up later.
         writeln!(f, "{}", line("user", "and the zebra test"))?;
         assert_eq!(store.sync(&tmp, Some("s1"))?, 0);
-        assert!(store.search("zebra", None, None, 5)?.is_empty());
+        assert!(find(&store, "zebra", None, None, 5)?.is_empty());
         assert_eq!(store.sync(&tmp, None)?, 1);
-        assert_eq!(store.search("zebra", None, None, 5)?[0].id, "s1:2");
-        assert!(store.search("certificates", None, None, 5)?.is_empty());
+        assert_eq!(find(&store, "zebra", None, None, 5)?[0].id, "s1:2");
+        assert!(find(&store, "certificates", None, None, 5)?.is_empty());
 
         // Prompts of a session without a transcript come from the history, once; a prompt of a
         // session with one is only in its turn. When a transcript goes, its prompts take over.
@@ -647,23 +785,73 @@ mod tests {
         };
         fs::write(tmp.join("history.jsonl"), history(&[("s1", "pre-push fails"), ("s9", "the walrus migration")]))?;
         assert_eq!(store.sync(&tmp, None)?, 0);
-        let hits = store.search("walrus", None, None, 5)?;
+        let hits = find(&store, "walrus", None, None, 5)?;
         assert_eq!((hits[0].id.as_str(), hits[0].prompt_only), ("s9:0", true));
-        assert_eq!(store.search("pre-push", None, None, 5)?.len(), 1);
+        assert_eq!(find(&store, "pre-push", None, None, 5)?.len(), 1);
         assert_eq!(store.resolve("s9")?, "s9");
         let mut h = fs::OpenOptions::new().append(true).open(tmp.join("history.jsonl"))?;
         write!(h, "{}", history(&[("s1", "typed in a live session")]))?;
         assert_eq!(store.sync(&tmp, None)?, 0);
-        assert!(store.search("typed", None, None, 5)?.is_empty());
+        assert!(find(&store, "typed", None, None, 5)?.is_empty());
         write!(h, "{}", history(&[("s9", "the walrus again")]))?;
         store.sync(&tmp, None)?;
-        assert_eq!(store.search("walrus again", None, None, 5)?[0].id, "s9:1");
+        assert_eq!(find(&store, "walrus again", None, None, 5)?[0].id, "s9:1");
         fs::remove_file(root.join("-w/s1.jsonl"))?;
         store.sync(&tmp, None)?;
-        let hits = store.search("pre-push", None, None, 5)?;
+        let hits = find(&store, "pre-push", None, None, 5)?;
         assert_eq!((hits.len(), hits[0].id.as_str(), hits[0].prompt_only), (1, "s1:0", true));
 
         fs::remove_dir_all(&tmp)?;
         Ok(())
+    }
+
+    #[test]
+    fn filters_by_age_caps_sessions_and_sorts_by_date() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("cloogle-test-options-{}", std::process::id()));
+        let root = tmp.join("projects").join("-w");
+        fs::create_dir_all(&root)?;
+        let line = |ts: &str, text: &str| {
+            format!(r#"{{"type":"user","cwd":"/w","timestamp":"{ts}","message":{{"content":"{text}"}}}}"#) + "\n"
+        };
+        let old: String = (1..=4).map(|day| line(&format!("2020-01-0{day}T10:00:00Z"), "the walrus migration")).collect();
+        fs::write(root.join("old.jsonl"), old)?;
+        let titled = line("2026-06-01T10:00:00Z", "the walrus migration") + r#"{"type":"ai-title","aiTitle":"Certificates"}"# + "\n";
+        fs::write(root.join("new.jsonl"), titled)?;
+
+        let mut store = Store::open(&tmp.join("cache"), false)?;
+        assert_eq!(store.sync(&tmp, None)?, 2);
+        let ids = |query: &str, opts: Options| -> Result<Vec<String>> {
+            Ok(store.search(query, &opts)?.hits.into_iter().map(|h| h.id).collect())
+        };
+
+        // Three turns of a session at most, unless asked otherwise.
+        assert_eq!(ids("walrus", Options::default())?.len(), 4);
+        assert_eq!(store.search("walrus", &Options::default())?.held_back, 1);
+        assert_eq!(ids("walrus", Options { per_session: 1, ..Options::default() })?.len(), 2);
+        assert_eq!(ids("walrus", Options { per_session: 0, ..Options::default() })?.len(), 5);
+
+        let since = time::epoch_secs("2026-01-01");
+        assert_eq!(ids("walrus", Options { since, ..Options::default() })?, ["new:0"]);
+        let newest = Options { by_date: true, per_session: 0, ..Options::default() };
+        assert_eq!(ids("walrus", newest)?, ["new:0", "old:3", "old:2", "old:1", "old:0"]);
+
+        // A title is matched with typos too, though its word is in no turn's text.
+        assert_eq!(ids("certificats", Options::default())?, ["new:0"]);
+
+        drop(store);
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_recent_turn_scores_a_little_more() {
+        let now = 1_800_000_000;
+        let day = 86_400;
+        assert_eq!(recency(now, now), 1.0 + RECENCY_BOOST);
+        assert!(recency(now, now - 30 * day) < recency(now, now - day));
+        assert!(recency(now, now - 3650 * day) < 1.001);
+        assert_eq!(recency(now, 0), 1.0);
+        assert_eq!(session_key("a"), session_key("a"));
+        assert_ne!(session_key("a"), session_key("b"));
     }
 }

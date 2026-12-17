@@ -1,6 +1,7 @@
 mod history;
 mod index;
 mod snippet;
+mod time;
 mod tokenize;
 mod transcript;
 
@@ -9,19 +10,27 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use index::{Hit, Result, Store};
+use index::{Hit, Options, Result, Store};
+use serde_json::json;
 
 const USAGE: &str = "\
 cloogle: search your Claude Code sessions
 
 usage:
-  cloogle [search] <query...> [-p <project>] [-n <limit>]
+  cloogle [search] <query...> [options]
   cloogle show <session>          list a session's turns
   cloogle show <session>:<turn>   print one turn
   cloogle index                   rebuild the index from scratch
 
-<session> is any unique prefix of a session (or subagent) id.
--p keeps turns whose working directory contains all words of <project>.
+search options:
+  -p, --project <words>   keep turns whose working directory contains all these words
+  -n, --limit <n>         how many results (default 10)
+      --since <when>      keep turns from then on: 12h, 7d, 2w, or a date like 2026-11-03
+      --sort date         newest first, instead of best first
+      --per-session <n>   at most n turns of one session (default 3, 0 for no cap)
+      --json              one JSON object per result, one per line
+
+<session> is any unique prefix of a session (or subagent) id. show takes --json too.
 
 Transcripts are read from $CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects), and
 prompts whose transcript was cleaned up from $CLAUDE_CONFIG_DIR/history.jsonl.
@@ -64,14 +73,29 @@ fn run() -> Result<()> {
 }
 
 fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
-    let mut project = None;
-    let mut limit = 10;
+    let mut opts = Options { exclude, ..Options::default() };
+    let mut as_json = false;
     let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        let mut value = || it.next().map(String::as_str).ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
-            "-p" | "--project" => project = Some(it.next().ok_or("-p needs a value")?.as_str()),
-            "-n" | "--limit" => limit = it.next().ok_or("-n needs a value")?.parse()?,
+            "-p" | "--project" => opts.project = Some(value()?),
+            "-n" | "--limit" => opts.limit = value()?.parse()?,
+            "--per-session" => opts.per_session = value()?.parse()?,
+            "--since" => {
+                let v = value()?;
+                let since = time::since(v, time::now());
+                opts.since = Some(since.ok_or_else(|| format!("bad --since {v:?}: use 12h, 7d, 2w or 2026-11-03"))?);
+            }
+            "--sort" => {
+                opts.by_date = match value()? {
+                    "date" => true,
+                    "score" => false,
+                    v => return Err(format!("bad --sort {v:?}: use date or score").into()),
+                }
+            }
+            "--json" => as_json = true,
             _ => words.push(arg.as_str()),
         }
     }
@@ -79,7 +103,28 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
         return Err(format!("nothing to search for\n\n{USAGE}").into());
     }
 
-    let hits = store.search(&words.join(" "), project, exclude, limit)?;
+    let found = store.search(&words.join(" "), &opts)?;
+    let hits = found.hits;
+    if as_json {
+        for hit in &hits {
+            println!(
+                "{}",
+                json!({
+                    "id": hit.id,
+                    "session": hit.session,
+                    "turn": hit.turn,
+                    "ts": hit.ts,
+                    "cwd": hit.cwd,
+                    "title": hit.title,
+                    "prompt_only": hit.prompt_only,
+                    "path": hit.path,
+                    "score": hit.score,
+                    "snippet": hit.fragment,
+                })
+            );
+        }
+        return Ok(());
+    }
     if hits.is_empty() {
         println!("no results");
     }
@@ -95,11 +140,19 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
         println!("    {}", style.dim(&hit.id));
         println!("    {}\n", highlight(hit, &style));
     }
+    if found.held_back > 0 {
+        let more = format!(
+            "{} more from the sessions above (at most {} each): --per-session 0 shows them",
+            found.held_back, opts.per_session
+        );
+        println!("{}", style.dim(&more));
+    }
     Ok(())
 }
 
 fn show(store: &Store, args: &[String]) -> Result<()> {
-    let arg = args.first().ok_or("show needs a session id")?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let arg = args.iter().find(|a| *a != "--json").ok_or("show needs a session id")?;
     let (prefix, turn) = match arg.rsplit_once(':') {
         Some((p, n)) => (p, Some(n.parse::<u64>().map_err(|_| format!("bad turn number {n:?}"))?)),
         None => (arg.as_str(), None),
@@ -107,6 +160,31 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     let id = store.resolve(prefix)?;
     let turns = store.session(&id)?;
     let first = turns.first().ok_or_else(|| format!("{id} has no turns"))?;
+    if as_json {
+        let mut session = json!({
+            "session": id,
+            "title": first.title,
+            "cwd": first.cwd,
+            "prompt_only": first.prompt_only,
+        });
+        match turn {
+            None => {
+                let list: Vec<_> = turns
+                    .iter()
+                    .map(|t| json!({ "turn": t.turn, "ts": t.ts, "summary": clip_chars(t.text.lines().next().unwrap_or_default(), 200) }))
+                    .collect();
+                session["turns"] = json!(list);
+            }
+            Some(n) => {
+                let t = turns.iter().find(|t| t.turn == n).ok_or_else(|| format!("{id} has no turn {n}"))?;
+                session["turn"] = json!(t.turn);
+                session["ts"] = json!(t.ts);
+                session["text"] = json!(t.text);
+            }
+        }
+        println!("{session}");
+        return Ok(());
+    }
     let style = Style::new();
     let title = if first.prompt_only { style.dim(PROMPT_ONLY) } else { first.title.clone() };
     println!("{}  {title}", style.bold(&id));
