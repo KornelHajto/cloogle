@@ -1,5 +1,7 @@
 mod history;
 mod index;
+mod json;
+mod mcp;
 mod snippet;
 mod time;
 mod tokenize;
@@ -11,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use index::{Hit, Options, Result, Store};
-use serde_json::json;
 
 const USAGE: &str = "\
 cloogle: search your Claude Code sessions
@@ -21,6 +22,7 @@ usage:
   cloogle show <session>          list a session's turns
   cloogle show <session>:<turn>   print one turn
   cloogle index                   rebuild the index from scratch
+  cloogle mcp                     serve searches to Claude over the Model Context Protocol
 
 search options:
   -p, --project <words>   keep turns whose working directory contains all these words
@@ -51,7 +53,7 @@ fn run() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        Some(cmd @ ("search" | "show" | "index")) => (cmd, &args[1..]),
+        Some(cmd @ ("search" | "show" | "index" | "mcp")) => (cmd, &args[1..]),
         Some(_) => ("search", &args[..]),
     };
 
@@ -60,7 +62,13 @@ fn run() -> Result<()> {
     // Inside Claude Code, the session running cloogle changes on every turn and would match its
     // own query: it is neither re-indexed nor shown.
     let current = env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
-    let indexed = store.sync(&config_dir()?, current.as_deref())?;
+    let config = config_dir()?;
+    if cmd == "mcp" {
+        // The server syncs before each tool call: a first, long indexing must not hold up
+        // the handshake the client is waiting for.
+        return mcp::serve(&mut store, &config, current.as_deref());
+    }
+    let indexed = store.sync(&config, current.as_deref())?;
     if cmd == "index" || started.elapsed() > Duration::from_secs(1) {
         eprintln!("indexed {indexed} transcript(s) in {:.1}s", started.elapsed().as_secs_f32());
     }
@@ -107,21 +115,7 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
     let hits = found.hits;
     if as_json {
         for hit in &hits {
-            println!(
-                "{}",
-                json!({
-                    "id": hit.id,
-                    "session": hit.session,
-                    "turn": hit.turn,
-                    "ts": hit.ts,
-                    "cwd": hit.cwd,
-                    "title": hit.title,
-                    "prompt_only": hit.prompt_only,
-                    "path": hit.path,
-                    "score": hit.score,
-                    "snippet": hit.fragment,
-                })
-            );
+            println!("{}", json::hit(hit));
         }
         return Ok(());
     }
@@ -161,28 +155,7 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     let turns = store.session(&id)?;
     let first = turns.first().ok_or_else(|| format!("{id} has no turns"))?;
     if as_json {
-        let mut session = json!({
-            "session": id,
-            "title": first.title,
-            "cwd": first.cwd,
-            "prompt_only": first.prompt_only,
-        });
-        match turn {
-            None => {
-                let list: Vec<_> = turns
-                    .iter()
-                    .map(|t| json!({ "turn": t.turn, "ts": t.ts, "summary": clip_chars(t.text.lines().next().unwrap_or_default(), 200) }))
-                    .collect();
-                session["turns"] = json!(list);
-            }
-            Some(n) => {
-                let t = turns.iter().find(|t| t.turn == n).ok_or_else(|| format!("{id} has no turn {n}"))?;
-                session["turn"] = json!(t.turn);
-                session["ts"] = json!(t.ts);
-                session["text"] = json!(t.text);
-            }
-        }
-        println!("{session}");
+        println!("{}", json::session(&id, &turns, turn, usize::MAX)?);
         return Ok(());
     }
     let style = Style::new();

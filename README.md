@@ -31,6 +31,7 @@ cloogle [search] <query...> [-p <project>] [-n <limit>] [--since <when>] [--sort
 cloogle show <session>          list a session's turns
 cloogle show <session>:<turn>   print one turn
 cloogle index                   rebuild the index from scratch
+cloogle mcp                     serve searches to Claude (see below)
 ```
 
 - `<session>` is any unique prefix of a session (or subagent) id.
@@ -44,6 +45,27 @@ cloogle index                   rebuild the index from scratch
 - Run inside Claude Code, the current session (`$CLAUDE_CODE_SESSION_ID`) is left out of
   results, since it would match its own query. It is not re-indexed while it runs either; the
   next search from anywhere else catches it up.
+
+## Let Claude search
+
+Claude Code can search your past sessions itself, when you say "like we did last week" or
+hit a problem you have solved before. There are two ways, and they work together.
+
+**MCP server.** `cloogle mcp` speaks the Model Context Protocol on stdin/stdout and offers
+two tools: `search_sessions` (the search, with `project`, `since`, `sort`, `limit` and
+`per_session`) and `get_session` (a session's turns, or one turn in full). Register it once:
+
+```
+claude mcp add --scope user cloogle -- cloogle mcp
+```
+
+**Skill.** [skills/cloogle/SKILL.md](skills/cloogle/SKILL.md) tells Claude when to search,
+how to write a query and how to read the results. It uses the tools above when the server is
+registered, and `cloogle --json` otherwise. Copy the directory to your skills:
+
+```
+cp -r skills/cloogle ~/.claude/skills/
+```
 
 ## How it works
 
