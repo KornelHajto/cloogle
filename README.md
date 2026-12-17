@@ -42,6 +42,8 @@ cloogle index                   rebuild the index from scratch
 
 - **Unit of search: a turn.** One user prompt and everything until the next one: replies,
   tool calls (as their inputs) and tool results (first and last 1 KB, where errors are).
+  What Claude Code injects mid-session (system reminders, command caveats) stays in the turn
+  it lands in, and compaction summaries are left out: they retell turns already indexed.
 - **Tokenizer for identifiers.** Lowercased runs of letters and digits, also split at
   camelCase and letter/digit boundaries (`ByteBuddy` → `bytebuddy byte buddy`). Words joined
   by `_ - .` are also kept whole (`load_config.yaml`, `proj-123`, `1.4.6`), so an exact

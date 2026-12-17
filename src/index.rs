@@ -34,7 +34,7 @@ use crate::transcript;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Bump when the schema or what goes into a turn changes: the index is then rebuilt.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const WRITER_HEAP: usize = 256 << 20;
 const TITLE_BOOST: f32 = 2.0;
 const PREFIX_BOOST: f32 = 0.7;
