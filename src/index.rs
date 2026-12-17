@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
@@ -326,7 +325,11 @@ impl Store {
 
     fn save_manifest(&self) -> Result<()> {
         let tmp = self.manifest_path.with_extension("json.tmp");
-        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
         file.write_all(&serde_json::to_vec(&self.manifest)?)?;
         // No fsync: the rename is atomic, and a manifest lost in a crash only costs a re-read or
         // a rebuild (an unreadable one makes the next run rebuild), never a wrong index.
@@ -479,7 +482,12 @@ impl Store {
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    // Elsewhere the directory gets the permissions of its parent, the user's own profile.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// `.../<session>/subagents/agent-x.jsonl` -> `<session>`
@@ -510,7 +518,9 @@ fn list_transcripts(root: &Path) -> Result<HashMap<String, (u64, u64)>> {
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-                let Ok(meta) = entry.metadata() else { continue };
+                // Not entry.metadata(): on Windows that is the directory's copy of the size and
+                // mtime, which lags behind while a writer holds the file open.
+                let Ok(meta) = fs::metadata(&path) else { continue };
                 let mtime = meta
                     .modified()
                     .ok()
@@ -559,11 +569,11 @@ fn expand(searcher: &Searcher, field: Field, word: &str) -> Result<Vec<(String, 
     };
     let mut found: HashMap<String, f32> = HashMap::new();
     let mut add = |key: &[u8], boost: f32| {
-        if let Ok(term) = std::str::from_utf8(key) {
-            if term != word {
-                let best = found.entry(term.to_string()).or_insert(boost);
-                *best = best.max(boost);
-            }
+        if let Ok(term) = std::str::from_utf8(key)
+            && term != word
+        {
+            let best = found.entry(term.to_string()).or_insert(boost);
+            *best = best.max(boost);
         }
     };
     for segment in searcher.segment_readers() {

@@ -84,10 +84,10 @@ pub fn snippet(text: &str, terms: &HashMap<String, Match>, width: usize) -> Snip
     // Start at a word boundary within the lead, so the snippet does not open mid-word.
     let first = found[best].0.start;
     let mut start = floor_boundary(text, first.saturating_sub(lead));
-    if start > 0 {
-        if let Some(space) = text[start..first].find(char::is_whitespace) {
-            start += space + 1;
-        }
+    if start > 0
+        && let Some(space) = text[start..first].find(char::is_whitespace)
+    {
+        start += space + 1;
     }
     let end = floor_boundary(text, start + width);
     let mut inside: Vec<Range<usize>> = found

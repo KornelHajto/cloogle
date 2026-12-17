@@ -89,10 +89,10 @@ pub fn parse(bytes: &[u8]) -> Transcript {
         let Ok(rec) = serde_json::from_slice::<Record>(line) else {
             continue;
         };
-        if t.cwd.is_empty() {
-            if let Some(cwd) = rec.cwd {
-                t.cwd = cwd;
-            }
+        if t.cwd.is_empty()
+            && let Some(cwd) = rec.cwd
+        {
+            t.cwd = cwd;
         }
         match rec.kind.as_str() {
             "ai-title" => t.title = rec.ai_title.unwrap_or(t.title),

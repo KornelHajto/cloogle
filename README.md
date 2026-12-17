@@ -21,6 +21,8 @@ $ cloogle show 0a1b2c3d:10     # print that turn in full
 cargo install --path .
 ```
 
+Builds on Linux, macOS and Windows.
+
 ## Usage
 
 ```
@@ -62,7 +64,8 @@ cloogle index                   rebuild the index from scratch
 - **Always fresh.** A manifest records each transcript's mtime and size. Every run
   re-indexes only what changed, normally just the session in progress.
 
-The index lives in `~/.cache/cloogle` (mode 0700). It holds transcript text, which can
+The index lives in `$XDG_CACHE_HOME/cloogle`: by default `~/.cache/cloogle` (mode 0700), on
+Windows `%LOCALAPPDATA%\cloogle`. It holds transcript text, which can
 include secrets, so keep it local. This repo must never contain transcripts or index files;
 tests use synthetic data.
 

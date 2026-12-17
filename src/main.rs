@@ -6,7 +6,7 @@ mod transcript;
 
 use std::env;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use index::{Hit, Result, Store};
@@ -25,8 +25,8 @@ usage:
 
 Transcripts are read from $CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects), and
 prompts whose transcript was cleaned up from $CLAUDE_CONFIG_DIR/history.jsonl.
-The index is kept in $XDG_CACHE_HOME/cloogle (default ~/.cache/cloogle) and
-brought up to date on every run.";
+The index is kept in $XDG_CACHE_HOME/cloogle (default ~/.cache/cloogle, on Windows
+%LOCALAPPDATA%\\cloogle) and brought up to date on every run.";
 
 fn main() {
     if let Err(e) = run() {
@@ -114,7 +114,7 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     if first.prompt_only {
         println!("{}", style.dim("the transcript was cleaned up: only your prompts were kept"));
     } else if !id.starts_with("agent-") {
-        println!("{}", style.dim(&format!("resume: cd {} && claude --resume {id}", first.cwd)));
+        println!("{}", style.dim(&resume_hint(&first.cwd, &id)));
     }
     println!();
     match turn {
@@ -133,6 +133,16 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// How to get back into a session. On Windows no one-liner works in every shell (`&&` is not
+/// PowerShell 5.1, `;` is not cmd), so the directory and the command are given apart.
+fn resume_hint(cwd: &str, id: &str) -> String {
+    if cfg!(windows) {
+        format!("resume: claude --resume {id}   (run in {cwd})")
+    } else {
+        format!("resume: cd {cwd} && claude --resume {id}")
+    }
+}
+
 /// Marks hits from the prompt history, whose transcript is gone.
 const PROMPT_ONLY: &str = "[prompt only]";
 
@@ -146,18 +156,30 @@ fn config_dir() -> Result<PathBuf> {
 fn cache_dir() -> Result<PathBuf> {
     match env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => Ok(PathBuf::from(dir).join("cloogle")),
-        None => Ok(home()?.join(".cache/cloogle")),
+        None => match env::var_os("LOCALAPPDATA").filter(|v| cfg!(windows) && !v.is_empty()) {
+            Some(dir) => Ok(PathBuf::from(dir).join("cloogle")),
+            None => Ok(home()?.join(".cache").join("cloogle")),
+        },
     }
 }
 
 fn home() -> Result<PathBuf> {
-    Ok(env::var_os("HOME").filter(|v| !v.is_empty()).ok_or("HOME is not set")?.into())
+    // Windows has no HOME outside Unix-like shells: the profile directory is USERPROFILE.
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| env::var_os(name).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| "neither HOME nor USERPROFILE is set".into())
 }
 
 fn home_to_tilde(path: &str) -> String {
-    match env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => format!("~{}", &path[home.len()..]),
-        _ => path.to_string(),
+    match home() {
+        Ok(home) => match Path::new(path).strip_prefix(&home) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+            Err(_) => path.to_string(),
+        },
+        Err(_) => path.to_string(),
     }
 }
 
