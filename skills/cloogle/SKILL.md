@@ -51,8 +51,12 @@ Useful options, the same in both forms:
    directory. To continue that session they can run `claude --resume <session>` in that
    directory.
 
-A hit with `prompt_only: true` comes from a session whose transcript was deleted: only what
-the user typed is left, not what was done. Say so rather than guessing the outcome.
+A hit with `archived: true` comes from a session whose transcript Claude Code deleted. Its
+turns are the copy cloogle kept: read them as usual, but the session cannot be resumed, and
+long tool output is clipped.
+
+A hit with `prompt_only: true` comes from a deleted session of which only what the user typed
+is left, not what was done. Say so rather than guessing the outcome.
 
 Past sessions are a record of what was tried then, not of how things are now: check a file,
 command or setting they mention before relying on it.

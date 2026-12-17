@@ -1,3 +1,4 @@
+mod archive;
 mod history;
 mod index;
 mod json;
@@ -22,6 +23,7 @@ usage:
   cloogle show <session>          list a session's turns
   cloogle show <session>:<turn>   print one turn
   cloogle index                   rebuild the index from scratch
+  cloogle forget <session>        drop a session cloogle kept after its transcript was deleted
   cloogle mcp                     serve searches to Claude over the Model Context Protocol
 
 search options:
@@ -36,6 +38,8 @@ search options:
 
 Transcripts are read from $CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects), and
 prompts whose transcript was cleaned up from $CLAUDE_CONFIG_DIR/history.jsonl.
+When Claude Code deletes a transcript, its turns stay searchable, marked [archived]
+(CLOOGLE_ARCHIVE=0 turns that off; forget drops one session).
 The index is kept in $XDG_CACHE_HOME/cloogle (default ~/.cache/cloogle, on Windows
 %LOCALAPPDATA%\\cloogle) and brought up to date on every run.";
 
@@ -53,11 +57,11 @@ fn run() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        Some(cmd @ ("search" | "show" | "index" | "mcp")) => (cmd, &args[1..]),
+        Some(cmd @ ("search" | "show" | "index" | "mcp" | "forget")) => (cmd, &args[1..]),
         Some(_) => ("search", &args[..]),
     };
 
-    let mut store = Store::open(&cache_dir()?, cmd == "index")?;
+    let mut store = Store::open(&cache_dir()?, cmd == "index", archive::enabled())?;
     let started = Instant::now();
     // Inside Claude Code, the session running cloogle changes on every turn and would match its
     // own query: it is neither re-indexed nor shown.
@@ -75,6 +79,13 @@ fn run() -> Result<()> {
 
     match cmd {
         "index" => Ok(()),
+        "forget" => {
+            let id = store.resolve(rest.first().ok_or("forget needs a session id")?)?;
+            let files = store.forget(&id)?;
+            store.sync(&config, current.as_deref())?;
+            println!("forgot {id} ({files} archived file(s) deleted)");
+            Ok(())
+        }
         "show" => show(&store, rest),
         _ => search(&store, rest, current.as_deref()),
     }
@@ -129,7 +140,11 @@ fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
             i + 1,
             when(&hit.ts),
             style.bold(&home_to_tilde(&hit.cwd)),
-            if hit.prompt_only { style.dim(PROMPT_ONLY) } else { hit.title.clone() }
+            match (hit.prompt_only, hit.archived) {
+                (true, _) => style.dim(PROMPT_ONLY),
+                (false, true) => format!("{}  {}", hit.title, style.dim(ARCHIVED)),
+                (false, false) => hit.title.clone(),
+            }
         );
         println!("    {}", style.dim(&hit.id));
         println!("    {}\n", highlight(hit, &style));
@@ -164,6 +179,8 @@ fn show(store: &Store, args: &[String]) -> Result<()> {
     println!("{}", home_to_tilde(&first.cwd));
     if first.prompt_only {
         println!("{}", style.dim("the transcript was cleaned up: only your prompts were kept"));
+    } else if first.archived {
+        println!("{}", style.dim("the transcript was cleaned up: this is the copy cloogle kept, it cannot be resumed"));
     } else if !id.starts_with("agent-") {
         println!("{}", style.dim(&resume_hint(&first.cwd, &id)));
     }
@@ -196,6 +213,8 @@ fn resume_hint(cwd: &str, id: &str) -> String {
 
 /// Marks hits from the prompt history, whose transcript is gone.
 const PROMPT_ONLY: &str = "[prompt only]";
+/// Marks hits whose transcript is gone but whose turns cloogle kept.
+const ARCHIVED: &str = "[archived]";
 
 fn config_dir() -> Result<PathBuf> {
     match env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {

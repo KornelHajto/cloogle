@@ -2,8 +2,8 @@
 
 Search engine for your Claude Code sessions. It indexes every transcript under
 `~/.claude/projects` (subagents included) and finds the turn where something was
-solved, typo-tolerant and in milliseconds. Sessions whose transcript was cleaned up
-still turn up from your prompt history, marked `[prompt only]`.
+solved, typo-tolerant and in milliseconds. Sessions whose transcript Claude Code cleaned
+up stay searchable from the copy cloogle kept, marked `[archived]`.
 
 ```
 $ cloogle load_config
@@ -31,6 +31,7 @@ cloogle [search] <query...> [-p <project>] [-n <limit>] [--since <when>] [--sort
 cloogle show <session>          list a session's turns
 cloogle show <session>:<turn>   print one turn
 cloogle index                   rebuild the index from scratch
+cloogle forget <session>        drop a session kept after its transcript was deleted
 cloogle mcp                     serve searches to Claude (see below)
 ```
 
@@ -103,6 +104,21 @@ include secrets, so keep it local. This repo must never contain transcripts or i
 tests use synthetic data.
 
 Transcripts and the prompt history are read from `$CLAUDE_CONFIG_DIR` (default `~/.claude`).
-Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30) from
-`settings.json`; after that only your prompts are left. Raise that setting (e.g. to 3650) to
-keep whole sessions searchable.
+
+## Deleted sessions stay searchable
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30), without a word.
+cloogle keeps what it indexed of them: when a transcript is gone, its turns are written to
+`archive/<session>.json` in the cache directory and stay searchable, marked `[archived]`.
+`cloogle show` prints them like any session.
+
+- What is kept is the text cloogle searches (long tool output clipped to its first and last
+  1 KB), about 1% of the size of the transcripts. It is enough to read what was done, not to
+  resume the session: raise `cleanupPeriodDays` in `settings.json` for that.
+- The archive survives `cloogle index` and upgrades of cloogle. A session is archived the
+  first time cloogle runs after its transcript went, so it must have run at least once while
+  the transcript existed.
+- `cloogle forget <session>` deletes an archived session, and its subagents', for good.
+- `CLOOGLE_ARCHIVE=0` turns archiving off: deleted sessions then leave only your prompts,
+  from the prompt history, marked `[prompt only]`.
+- Anything secret in a session now stays in the cache directory until you forget it.

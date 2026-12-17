@@ -17,6 +17,7 @@ pub fn hit(hit: &Hit) -> Value {
         "cwd": hit.cwd,
         "title": hit.title,
         "prompt_only": hit.prompt_only,
+        "archived": hit.archived,
         "path": hit.path,
         "score": hit.score,
         "snippet": hit.fragment,
@@ -32,6 +33,7 @@ pub fn session(id: &str, turns: &[TurnDoc], turn: Option<u64>, cap: usize) -> Re
         "title": first.title,
         "cwd": first.cwd,
         "prompt_only": first.prompt_only,
+        "archived": first.archived,
     });
     match turn {
         None => {

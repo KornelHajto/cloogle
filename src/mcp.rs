@@ -90,8 +90,9 @@ fn tools() -> Value {
 replies, tool calls and tool results. Typo-tolerant; identifiers like load_config.yaml or \
 PROJ-123 match exactly. Returns the best turns, each with its session, turn number, time, \
 working directory, session title and a snippet. Turns matching every word come first. A hit \
-marked prompt_only is from a session whose transcript was deleted: only the user's prompts are \
-left.",
+marked archived is from a session whose transcript was deleted: its turns are a kept copy and \
+the session cannot be resumed. A hit marked prompt_only is from a deleted session of which only \
+the user's prompts are left.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -165,7 +166,7 @@ mod tests {
         fs::create_dir_all(&root)?;
         let line = r#"{"type":"user","cwd":"/w/my-app","timestamp":"2026-06-01T10:00:00Z","message":{"content":"the walrus migration"}}"#;
         fs::write(root.join("s1.jsonl"), format!("{line}\n"))?;
-        let mut store = Store::open(&tmp.join("cache"), false)?;
+        let mut store = Store::open(&tmp.join("cache"), false, true)?;
         let mut ask = |message: Value| handle(&mut store, &tmp, None, &message);
 
         let hello = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }))
