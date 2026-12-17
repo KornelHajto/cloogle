@@ -45,7 +45,10 @@ fn run() -> Result<()> {
 
     let mut store = Store::open(&cache_dir()?, cmd == "index")?;
     let started = Instant::now();
-    let indexed = store.sync(&projects_dir()?)?;
+    // Inside Claude Code, the session running cloogle changes on every turn and would match its
+    // own query: it is neither re-indexed nor shown.
+    let current = env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let indexed = store.sync(&projects_dir()?, current.as_deref())?;
     if cmd == "index" || started.elapsed() > Duration::from_secs(1) {
         eprintln!("indexed {indexed} transcript(s) in {:.1}s", started.elapsed().as_secs_f32());
     }
@@ -53,11 +56,11 @@ fn run() -> Result<()> {
     match cmd {
         "index" => Ok(()),
         "show" => show(&store, rest),
-        _ => search(&store, rest),
+        _ => search(&store, rest, current.as_deref()),
     }
 }
 
-fn search(store: &Store, args: &[String]) -> Result<()> {
+fn search(store: &Store, args: &[String], exclude: Option<&str>) -> Result<()> {
     let mut project = None;
     let mut limit = 10;
     let mut words = Vec::new();
@@ -73,9 +76,7 @@ fn search(store: &Store, args: &[String]) -> Result<()> {
         return Err(format!("nothing to search for\n\n{USAGE}").into());
     }
 
-    // Inside Claude Code, the session doing the search would match its own query: leave it out.
-    let current = env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
-    let hits = store.search(&words.join(" "), project, current.as_deref(), limit)?;
+    let hits = store.search(&words.join(" "), project, exclude, limit)?;
     if hits.is_empty() {
         println!("no results");
     }

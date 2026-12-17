@@ -17,7 +17,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
@@ -136,11 +136,16 @@ impl Store {
     /// Re-indexes the transcripts under `root` that changed since the last sync and drops the
     /// ones that are gone. Returns how many files were indexed. When another cloogle is
     /// indexing right now, it does nothing and searches use the index as it is.
-    pub fn sync(&mut self, root: &Path) -> Result<usize> {
+    ///
+    /// The transcript of session `skip` is left as it was indexed: it is the session running
+    /// this search, which changes on every turn and is excluded from the results anyway. A
+    /// later sync from anywhere else picks it up.
+    pub fn sync(&mut self, root: &Path, skip: Option<&str>) -> Result<usize> {
+        let skipped = |p: &str| skip.is_some_and(|id| Path::new(p).file_stem().is_some_and(|s| s == id));
         let current = list_transcripts(root)?;
         let changed: Vec<&String> = current
             .iter()
-            .filter(|&(p, v)| self.manifest.files.get(p) != Some(v))
+            .filter(|&(p, v)| self.manifest.files.get(p) != Some(v) && !skipped(p))
             .map(|(p, _)| p)
             .collect();
         let removed: Vec<&String> =
@@ -189,7 +194,13 @@ impl Store {
 
         let unreadable: HashSet<&String> = unreadable.into_iter().collect();
         let indexed = changed.len() - unreadable.len();
-        let files = current.iter().filter(|(p, _)| !unreadable.contains(p)).map(|(p, v)| (p.clone(), *v)).collect();
+        let mut files = HashMap::new();
+        for (p, v) in &current {
+            let indexed_as = if skipped(p) { self.manifest.files.get(p).copied() } else { Some(*v) };
+            if let Some(v) = indexed_as.filter(|_| !unreadable.contains(p)) {
+                files.insert(p.clone(), v);
+            }
+        }
         self.manifest.files = files;
         self.save_manifest()?;
         Ok(indexed)
@@ -286,26 +297,34 @@ impl Store {
 
         let mut snippets = SnippetGenerator::create(&searcher, &some, self.f.text)?;
         snippets.set_max_num_chars(SNIPPET_CHARS);
-        hits.into_iter()
-            .map(|a| {
-                let doc: TantivyDocument = searcher.doc(a)?;
-                let snippet = snippets.snippet_from_doc(&doc);
-                let (fragment, highlights) = if snippet.fragment().is_empty() {
-                    let text = self.str(&doc, self.f.text);
-                    (text[..transcript::floor_boundary(&text, SNIPPET_CHARS)].to_string(), Vec::new())
-                } else {
-                    (snippet.fragment().to_string(), snippet.highlighted().to_vec())
-                };
-                Ok(Hit {
-                    id: self.str(&doc, self.f.id),
-                    cwd: self.str(&doc, self.f.cwd),
-                    title: self.str(&doc, self.f.title),
-                    ts: self.str(&doc, self.f.ts),
-                    fragment,
-                    highlights,
-                })
-            })
-            .collect()
+        // A snippet re-tokenizes its whole turn, which can be hundreds of KB: one thread per hit.
+        let (searcher, snippets) = (&searcher, &snippets);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = hits
+                .into_iter()
+                .map(|a| s.spawn(move || self.hit(searcher, snippets, a)))
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("snippet thread panicked")).collect()
+        })
+    }
+
+    fn hit(&self, searcher: &Searcher, snippets: &SnippetGenerator, a: DocAddress) -> Result<Hit> {
+        let doc: TantivyDocument = searcher.doc(a)?;
+        let snippet = snippets.snippet_from_doc(&doc);
+        let (fragment, highlights) = if snippet.fragment().is_empty() {
+            let text = self.str(&doc, self.f.text);
+            (text[..transcript::floor_boundary(&text, SNIPPET_CHARS)].to_string(), Vec::new())
+        } else {
+            (snippet.fragment().to_string(), snippet.highlighted().to_vec())
+        };
+        Ok(Hit {
+            id: self.str(&doc, self.f.id),
+            cwd: self.str(&doc, self.f.cwd),
+            title: self.str(&doc, self.f.title),
+            ts: self.str(&doc, self.f.ts),
+            fragment,
+            highlights,
+        })
     }
 
     fn word_query(&self, searcher: &Searcher, word: &str) -> Result<Box<dyn Query>> {
@@ -420,34 +439,41 @@ fn boosted(q: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
 }
 
 /// The word itself, then the indexed terms it is a prefix of (from 3 letters) or a few edits
-/// away from (1 edit from 4 letters, 2 from 8), best and shortest first.
+/// away from (1 edit from 4 letters, 2 from 8; a transposition counts as one), best and
+/// shortest first. Both walk the term dictionary's FST: a range scan for the prefix and a
+/// Levenshtein automaton for typos, so only matching branches are visited.
 fn expand(searcher: &Searcher, field: Field, word: &str) -> Result<Vec<(String, f32)>> {
-    let chars: Vec<char> = word.chars().collect();
-    let prefix = chars.len() >= 3;
-    let max_edits = match chars.len() {
+    let len = word.chars().count();
+    let max_edits = match len {
         0..=3 => 0,
         4..=7 => 1,
         _ => 2,
     };
+    let typos = match max_edits {
+        0 => None,
+        d => Some(FuzzyTermQuery::new(Term::from_field_text(field, word), d, true).automaton()?),
+    };
     let mut found: HashMap<String, f32> = HashMap::new();
-    if prefix || max_edits > 0 {
-        for segment in searcher.segment_readers() {
-            let inverted = segment.inverted_index(field)?;
-            let mut terms = inverted.terms().stream()?;
-            while terms.advance() {
-                let Ok(term) = std::str::from_utf8(terms.key()) else { continue };
-                if term == word {
-                    continue;
-                }
-                let boost = if prefix && term.starts_with(word) {
-                    PREFIX_BOOST
-                } else if max_edits > 0 && within_edits(term, &chars, max_edits) {
-                    TYPO_BOOST
-                } else {
-                    continue;
-                };
+    let mut add = |key: &[u8], boost: f32| {
+        if let Ok(term) = std::str::from_utf8(key) {
+            if term != word {
                 let best = found.entry(term.to_string()).or_insert(boost);
                 *best = best.max(boost);
+            }
+        }
+    };
+    for segment in searcher.segment_readers() {
+        let inverted = segment.inverted_index(field)?;
+        if len >= 3 {
+            let mut terms = inverted.terms().range().ge(word).into_stream()?;
+            while terms.advance() && terms.key().starts_with(word.as_bytes()) {
+                add(terms.key(), PREFIX_BOOST);
+            }
+        }
+        if let Some(dfa) = &typos {
+            let mut terms = inverted.terms().search(dfa).into_stream()?;
+            while terms.advance() {
+                add(terms.key(), TYPO_BOOST);
             }
         }
     }
@@ -458,46 +484,9 @@ fn expand(searcher: &Searcher, field: Field, word: &str) -> Result<Vec<(String, 
     Ok(out)
 }
 
-/// Levenshtein distance of `a` and `b` is at most `max`.
-fn within_edits(a: &str, b: &[char], max: usize) -> bool {
-    // a.len() counts bytes, an upper bound on its chars: cheap rejects before collecting.
-    if a.len() + max < b.len() || a.len() > (b.len() + max) * 4 {
-        return false;
-    }
-    let a: Vec<char> = a.chars().collect();
-    if a.len().abs_diff(b.len()) > max {
-        return false;
-    }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + usize::from(ca != cb));
-        }
-        if cur.iter().min().is_some_and(|&m| m > max) {
-            return false;
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b.len()] <= max
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn edits(a: &str, b: &str, max: usize) -> bool {
-        within_edits(a, &b.chars().collect::<Vec<_>>(), max)
-    }
-
-    #[test]
-    fn edit_distance() {
-        assert!(edits("buddy", "budy", 1));
-        assert!(edits("certificate", "certifcate", 1));
-        assert!(!edits("maven", "gradle", 2));
-        assert!(edits("árvíz", "arvíz", 1));
-    }
 
     #[test]
     fn indexes_searches_and_resyncs() -> Result<()> {
@@ -512,8 +501,8 @@ mod tests {
         fs::write(sub.join("agent-a1.jsonl"), line("user", "look for certificates") + "\n")?;
 
         let mut store = Store::open(&tmp.join("cache"), false)?;
-        assert_eq!(store.sync(&root)?, 2);
-        assert_eq!(store.sync(&root)?, 0);
+        assert_eq!(store.sync(&root, None)?, 2);
+        assert_eq!(store.sync(&root, None)?, 0);
 
         let hits = store.search("bytebudy java", None, None, 5)?; // typo
         assert_eq!(hits[0].id, "s1:0");
@@ -526,8 +515,15 @@ mod tests {
         let mut f = fs::OpenOptions::new().append(true).open(root.join("-w/s1.jsonl"))?;
         writeln!(f, "{}", line("user", "now the gradle build"))?;
         fs::remove_file(sub.join("agent-a1.jsonl"))?;
-        assert_eq!(store.sync(&root)?, 1);
+        assert_eq!(store.sync(&root, None)?, 1);
         assert_eq!(store.session("s1")?.len(), 2);
+
+        // The session doing the search is not re-indexed while it runs, but is caught up later.
+        writeln!(f, "{}", line("user", "and the zebra test"))?;
+        assert_eq!(store.sync(&root, Some("s1"))?, 0);
+        assert!(store.search("zebra", None, None, 5)?.is_empty());
+        assert_eq!(store.sync(&root, None)?, 1);
+        assert_eq!(store.search("zebra", None, None, 5)?[0].id, "s1:2");
         assert!(store.search("certificates", None, None, 5)?.is_empty());
 
         fs::remove_dir_all(&tmp)?;

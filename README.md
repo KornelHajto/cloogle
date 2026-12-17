@@ -32,7 +32,8 @@ cloogle index                   rebuild the index from scratch
 - `<session>` is any unique prefix of a session (or subagent) id.
 - `-p my-app` keeps turns whose working directory contains those words.
 - Run inside Claude Code, the current session (`$CLAUDE_CODE_SESSION_ID`) is left out of
-  results, since it would match its own query.
+  results, since it would match its own query. It is not re-indexed while it runs either; the
+  next search from anywhere else catches it up.
 
 ## How it works
 
@@ -44,7 +45,11 @@ cloogle index                   rebuild the index from scratch
   identifier is one rare, high-scoring term.
 - **Ranking.** [tantivy](https://github.com/quickwit-oss/tantivy) BM25. Each query word also
   matches its prefix extensions (`cert` → `certificate`) and typos (1 edit from 4 letters,
-  2 from 8), scored lower. Turns matching every word come before turns matching some.
+  2 from 8; a transposition is one edit), scored lower. Both are found by walking the term
+  dictionary's FST, with a range scan and a Levenshtein automaton, not by scanning every term.
+  Turns matching every word come before turns matching some.
+- **Fast snippets.** The tokenizer scans bytes with an ASCII fast path and reuses its token
+  buffers; snippets for the hits are built in parallel.
 - **Always fresh.** A manifest records each transcript's mtime and size. Every run
   re-indexes only what changed, normally just the session in progress.
 
