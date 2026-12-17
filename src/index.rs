@@ -21,13 +21,13 @@ use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, Ter
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
-use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::TextAnalyzer;
 use tantivy::{
     doc, DocAddress, Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, TantivyError,
     Term,
 };
 
+use crate::snippet::{self, Match};
 use crate::tokenize::{self, IdentTokenizer};
 use crate::transcript;
 
@@ -261,10 +261,12 @@ impl Store {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let groups = words
+        let expansions = words
             .iter()
-            .map(|w| self.word_query(&searcher, w))
+            .map(|w| expand(&searcher, self.f.text, w))
             .collect::<Result<Vec<_>>>()?;
+        let groups: Vec<Box<dyn Query>> =
+            words.iter().zip(&expansions).map(|(w, terms)| self.word_query(w, terms)).collect();
         let filter: Vec<(Occur, Box<dyn Query>)> = words_of(project)
             .into_iter()
             .map(|w| (Occur::Must, term_query(self.f.cwd, &w)))
@@ -295,45 +297,44 @@ impl Store {
             }
         }
 
-        let mut snippets = SnippetGenerator::create(&searcher, &some, self.f.text)?;
-        snippets.set_max_num_chars(SNIPPET_CHARS);
-        // A snippet re-tokenizes its whole turn, which can be hundreds of KB: one thread per hit.
-        let (searcher, snippets) = (&searcher, &snippets);
+        // What each searched term means, for picking and marking the snippet.
+        let mut terms: HashMap<String, Match> = HashMap::new();
+        for (word, list) in expansions.into_iter().enumerate() {
+            for (term, boost) in list {
+                terms.entry(term).or_insert(Match { word, boost });
+            }
+        }
+        // Each hit's snippet scans its whole turn, which can be hundreds of KB: one thread each.
+        let (searcher, terms) = (&searcher, &terms);
         std::thread::scope(|s| {
-            let workers: Vec<_> = hits
-                .into_iter()
-                .map(|a| s.spawn(move || self.hit(searcher, snippets, a)))
-                .collect();
+            let workers: Vec<_> =
+                hits.into_iter().map(|a| s.spawn(move || self.hit(searcher, terms, a))).collect();
             workers.into_iter().map(|w| w.join().expect("snippet thread panicked")).collect()
         })
     }
 
-    fn hit(&self, searcher: &Searcher, snippets: &SnippetGenerator, a: DocAddress) -> Result<Hit> {
+    fn hit(&self, searcher: &Searcher, terms: &HashMap<String, Match>, a: DocAddress) -> Result<Hit> {
         let doc: TantivyDocument = searcher.doc(a)?;
-        let snippet = snippets.snippet_from_doc(&doc);
-        let (fragment, highlights) = if snippet.fragment().is_empty() {
-            let text = self.str(&doc, self.f.text);
-            (text[..transcript::floor_boundary(&text, SNIPPET_CHARS)].to_string(), Vec::new())
-        } else {
-            (snippet.fragment().to_string(), snippet.highlighted().to_vec())
-        };
+        let text = doc.get_first(self.f.text).and_then(|v| v.as_str()).unwrap_or_default();
+        let snippet = snippet::snippet(text, terms, SNIPPET_CHARS);
         Ok(Hit {
             id: self.str(&doc, self.f.id),
             cwd: self.str(&doc, self.f.cwd),
             title: self.str(&doc, self.f.title),
             ts: self.str(&doc, self.f.ts),
-            fragment,
-            highlights,
+            fragment: snippet.text,
+            highlights: snippet.highlights,
         })
     }
 
-    fn word_query(&self, searcher: &Searcher, word: &str) -> Result<Box<dyn Query>> {
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = expand(searcher, self.f.text, word)?
-            .into_iter()
-            .map(|(term, boost)| (Occur::Should, boosted(term_query(self.f.text, &term), boost)))
+    /// The word's terms in the text, or the word itself in the title.
+    fn word_query(&self, word: &str, terms: &[(String, f32)]) -> Box<dyn Query> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = terms
+            .iter()
+            .map(|(term, boost)| (Occur::Should, boosted(term_query(self.f.text, term), *boost)))
             .collect();
         clauses.push((Occur::Should, boosted(term_query(self.f.title, word), TITLE_BOOST)));
-        Ok(Box::new(BooleanQuery::new(clauses)))
+        Box::new(BooleanQuery::new(clauses))
     }
 
     /// The session or subagent whose id starts with `prefix`.

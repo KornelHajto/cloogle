@@ -1,4 +1,5 @@
 mod index;
+mod snippet;
 mod tokenize;
 mod transcript;
 

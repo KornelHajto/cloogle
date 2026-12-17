@@ -48,8 +48,10 @@ cloogle index                   rebuild the index from scratch
   2 from 8; a transposition is one edit), scored lower. Both are found by walking the term
   dictionary's FST, with a range scan and a Levenshtein automaton, not by scanning every term.
   Turns matching every word come before turns matching some.
-- **Fast snippets.** The tokenizer scans bytes with an ASCII fast path and reuses its token
-  buffers; snippets for the hits are built in parallel.
+- **Snippets.** The shown window is the one covering the most different query words (a
+  sliding window over the matches), not the one repeating one word most. The tokenizer scans
+  bytes with an ASCII fast path and allocates nothing per token, and the hits' snippets are
+  built in parallel.
 - **Always fresh.** A manifest records each transcript's mtime and size. Every run
   re-indexes only what changed, normally just the session in progress.
 

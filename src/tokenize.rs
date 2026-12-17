@@ -67,21 +67,42 @@ pub fn tokenize(text: &str, out: &mut Vec<Token>) {
     out.truncate(len);
 }
 
+/// Buffers reused from one text to the next.
 #[derive(Default)]
-struct Scratch {
+pub struct Scratch {
     words: Vec<(usize, usize)>,
     parts: Vec<(usize, usize)>,
+    lower: String,
 }
 
 /// Writes the tokens of `text` into `tokens[..n]`, reusing the strings already there, and
 /// returns n.
 fn fill(text: &str, tokens: &mut Vec<Token>, scratch: &mut Scratch) -> usize {
-    let Scratch { words, parts } = scratch;
+    let mut n = 0;
+    for_each_token(text, scratch, |from, to, position, term| {
+        if n == tokens.len() {
+            tokens.push(Token::default());
+        }
+        let token = &mut tokens[n];
+        n += 1;
+        token.offset_from = from;
+        token.offset_to = to;
+        token.position = position;
+        token.position_length = 1;
+        token.text.clear();
+        token.text.push_str(term);
+    });
+    n
+}
+
+/// Calls `f(from, to, position, term)` for each token of `text` in order, where `term` is the
+/// lowercased text of `text[from..to]`. Nothing is allocated per token.
+pub fn for_each_token(text: &str, scratch: &mut Scratch, mut f: impl FnMut(usize, usize, usize, &str)) {
+    let Scratch { words, parts, lower } = scratch;
     words.clear();
     word_ranges(text, words);
     words.retain(|(from, to)| to - from <= MAX_WORD_BYTES);
     let bytes = text.as_bytes();
-    let mut n = 0;
     let mut position = 0;
     let mut i = 0;
     while i < words.len() {
@@ -95,45 +116,43 @@ fn fill(text: &str, tokens: &mut Vec<Token>, scratch: &mut Scratch) -> usize {
         }
         let (from, to) = (words[i].0, words[j - 1].1);
         if j - i > 1 && to - from <= MAX_COMPOUND_BYTES {
-            emit(text, from, to, position, tokens, &mut n);
+            visit(text, from, to, position, lower, &mut f);
         }
         for &(from, to) in &words[i..j] {
             split(&text[from..to], parts);
-            emit(text, from, to, position, tokens, &mut n);
+            visit(text, from, to, position, lower, &mut f);
             if parts.len() > 1 {
                 for (k, &(a, b)) in parts.iter().enumerate() {
-                    emit(text, from + a, from + b, position + k, tokens, &mut n);
+                    visit(text, from + a, from + b, position + k, lower, &mut f);
                 }
             }
             position += parts.len();
         }
         i = j;
     }
-    n
 }
 
-fn emit(text: &str, from: usize, to: usize, position: usize, tokens: &mut Vec<Token>, n: &mut usize) {
+fn visit(
+    text: &str,
+    from: usize,
+    to: usize,
+    position: usize,
+    lower: &mut String,
+    f: &mut impl FnMut(usize, usize, usize, &str),
+) {
     let word = &text[from..to];
     // One-character words are noise; a non-ASCII character can be up to 4 bytes.
     if word.len() < 2 || (word.len() <= 4 && word.chars().nth(1).is_none()) {
         return;
     }
-    if *n == tokens.len() {
-        tokens.push(Token::default());
-    }
-    let token = &mut tokens[*n];
-    *n += 1;
-    token.offset_from = from;
-    token.offset_to = to;
-    token.position = position;
-    token.position_length = 1;
-    token.text.clear();
+    lower.clear();
     if word.is_ascii() {
-        token.text.push_str(word);
-        token.text.make_ascii_lowercase();
+        lower.push_str(word);
+        lower.make_ascii_lowercase();
     } else {
-        token.text.extend(word.chars().flat_map(char::to_lowercase));
+        lower.extend(word.chars().flat_map(char::to_lowercase));
     }
+    f(from, to, position, lower);
 }
 
 /// Appends the byte ranges of the runs of alphanumeric characters to `out`.
