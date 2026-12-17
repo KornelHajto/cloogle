@@ -1,0 +1,11 @@
+[package]
+name = "cloogle"
+version = "0.1.0"
+edition = "2024"
+description = "Search engine for Claude Code sessions"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tantivy = "0.27.0"

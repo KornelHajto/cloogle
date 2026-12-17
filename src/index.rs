@@ -1,0 +1,536 @@
+//! The tantivy index of all turns, kept in step with the transcript files.
+//!
+//! A manifest maps each indexed transcript to the (mtime, size) it had when indexed. A sync
+//! re-indexes only the files whose entry differs. Transcripts are append-only, so that is mostly
+//! the session in progress. The manifest is written only after the index commit, so a crash in
+//! between just re-indexes those files again.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::ops::Range;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use tantivy::collector::TopDocs;
+use tantivy::directory::MmapDirectory;
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
+};
+use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::TextAnalyzer;
+use tantivy::{
+    doc, DocAddress, Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, TantivyError,
+    Term,
+};
+
+use crate::tokenize::{self, IdentTokenizer};
+use crate::transcript;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Bump when the schema or what goes into a turn changes: the index is then rebuilt.
+const VERSION: u32 = 2;
+const WRITER_HEAP: usize = 256 << 20;
+const TITLE_BOOST: f32 = 2.0;
+const PREFIX_BOOST: f32 = 0.7;
+const TYPO_BOOST: f32 = 0.5;
+/// Fuzzy and prefix variants searched per query word, besides the word itself.
+const MAX_EXPANSIONS: usize = 16;
+const SNIPPET_CHARS: usize = 240;
+
+struct Fields {
+    path: Field,
+    session: Field,
+    id: Field,
+    turn: Field,
+    cwd: Field,
+    title: Field,
+    ts: Field,
+    text: Field,
+}
+
+fn schema() -> (Schema, Fields) {
+    let ident = TextOptions::default()
+        .set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(tokenize::NAME)
+                .set_index_option(IndexRecordOption::WithFreqs),
+        )
+        .set_stored();
+    let mut b = Schema::builder();
+    let f = Fields {
+        path: b.add_text_field("path", STRING | STORED),
+        session: b.add_text_field("session", STRING | STORED),
+        id: b.add_text_field("id", STRING | STORED),
+        turn: b.add_u64_field("turn", STORED),
+        cwd: b.add_text_field("cwd", ident.clone()),
+        title: b.add_text_field("title", ident.clone()),
+        ts: b.add_text_field("ts", STORED),
+        text: b.add_text_field("text", ident),
+    };
+    (b.build(), f)
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Manifest {
+    version: u32,
+    /// path -> (mtime in ns, size)
+    files: HashMap<String, (u64, u64)>,
+}
+
+pub struct Store {
+    index: Index,
+    f: Fields,
+    manifest_path: PathBuf,
+    manifest: Manifest,
+}
+
+pub struct Hit {
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub ts: String,
+    pub fragment: String,
+    pub highlights: Vec<Range<usize>>,
+}
+
+pub struct TurnDoc {
+    pub turn: u64,
+    pub cwd: String,
+    pub title: String,
+    pub ts: String,
+    pub text: String,
+}
+
+impl Store {
+    /// Opens the index in `cache`, starting over when `rebuild` is set or the index was made
+    /// by another version of cloogle.
+    pub fn open(cache: &Path, rebuild: bool) -> Result<Store> {
+        private_dir(cache)?;
+        let manifest_path = cache.join("manifest.json");
+        let index_dir = cache.join("index");
+        let mut manifest: Manifest = fs::read(&manifest_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if rebuild || manifest.version != VERSION {
+            if index_dir.exists() {
+                fs::remove_dir_all(&index_dir)?;
+            }
+            manifest = Manifest { version: VERSION, files: HashMap::new() };
+        }
+        private_dir(&index_dir)?;
+        let (schema, f) = schema();
+        let index = Index::open_or_create(MmapDirectory::open(&index_dir)?, schema)?;
+        index
+            .tokenizers()
+            .register(tokenize::NAME, TextAnalyzer::builder(IdentTokenizer::default()).build());
+        Ok(Store { index, f, manifest_path, manifest })
+    }
+
+    /// Re-indexes the transcripts under `root` that changed since the last sync and drops the
+    /// ones that are gone. Returns how many files were indexed. When another cloogle is
+    /// indexing right now, it does nothing and searches use the index as it is.
+    pub fn sync(&mut self, root: &Path) -> Result<usize> {
+        let current = list_transcripts(root)?;
+        let changed: Vec<&String> = current
+            .iter()
+            .filter(|&(p, v)| self.manifest.files.get(p) != Some(v))
+            .map(|(p, _)| p)
+            .collect();
+        let removed: Vec<&String> =
+            self.manifest.files.keys().filter(|p| !current.contains_key(*p)).collect();
+        if changed.is_empty() && removed.is_empty() {
+            return Ok(0);
+        }
+        let writer: IndexWriter = match self.index.writer(WRITER_HEAP) {
+            Ok(w) => w,
+            Err(TantivyError::LockFailure(..)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        for p in removed.iter().chain(&changed) {
+            writer.delete_term(Term::from_field_text(self.f.path, p));
+        }
+
+        let next = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let unreadable: Vec<&String> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| -> tantivy::Result<Vec<&String>> {
+                        let mut unreadable = Vec::new();
+                        loop {
+                            let Some(&path) = changed.get(next.fetch_add(1, Ordering::Relaxed))
+                            else {
+                                return Ok(unreadable);
+                            };
+                            match fs::read(path) {
+                                Ok(bytes) => self.add_transcript(&writer, path, &bytes)?,
+                                Err(_) => unreadable.push(path),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("indexing thread panicked")).collect::<tantivy::Result<Vec<_>>>()
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let mut writer = writer;
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+
+        let unreadable: HashSet<&String> = unreadable.into_iter().collect();
+        let indexed = changed.len() - unreadable.len();
+        let files = current.iter().filter(|(p, _)| !unreadable.contains(p)).map(|(p, v)| (p.clone(), *v)).collect();
+        self.manifest.files = files;
+        self.save_manifest()?;
+        Ok(indexed)
+    }
+
+    fn add_transcript(&self, writer: &IndexWriter, path: &str, bytes: &[u8]) -> tantivy::Result<()> {
+        let f = &self.f;
+        let t = transcript::parse(bytes);
+        let p = Path::new(path);
+        let stem = p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let title = match subagent_parent(p) {
+            Some(parent) => {
+                format!("subagent of {} {}", &parent[..parent.len().min(8)], t.title).trim_end().to_string()
+            }
+            None => t.title,
+        };
+        for (i, turn) in t.turns.into_iter().enumerate() {
+            writer.add_document(doc!(
+                f.path => path,
+                f.session => stem.as_ref(),
+                f.id => format!("{stem}:{i}"),
+                f.turn => i as u64,
+                f.cwd => t.cwd.as_str(),
+                f.title => title.as_str(),
+                f.ts => turn.ts,
+                f.text => turn.text,
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn save_manifest(&self) -> Result<()> {
+        let tmp = self.manifest_path.with_extension("json.tmp");
+        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        file.write_all(&serde_json::to_vec(&self.manifest)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.manifest_path)?;
+        Ok(())
+    }
+
+    fn searcher(&self) -> Result<Searcher> {
+        let reader = self.index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
+        Ok(reader.searcher())
+    }
+
+    /// Turns matching every query word come first, then turns matching some of them. Each word
+    /// also matches its prefix extensions and near typos, scored lower. `project` keeps turns
+    /// whose cwd has all its words; `exclude` drops one session (the one searching).
+    pub fn search(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        exclude: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        let searcher = self.searcher()?;
+        let words = words(query);
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let groups = words
+            .iter()
+            .map(|w| self.word_query(&searcher, w))
+            .collect::<Result<Vec<_>>>()?;
+        let filter: Vec<(Occur, Box<dyn Query>)> = words_of(project)
+            .into_iter()
+            .map(|w| (Occur::Must, term_query(self.f.cwd, &w)))
+            .chain(exclude.map(|id| {
+                let q = TermQuery::new(Term::from_field_text(self.f.session, id), IndexRecordOption::Basic);
+                (Occur::MustNot, Box::new(q) as Box<dyn Query>)
+            }))
+            .collect();
+
+        let every = BooleanQuery::new(
+            groups.iter().map(|g| (Occur::Must, g.box_clone())).chain(filter.iter().map(|(o, q)| (*o, q.box_clone()))).collect(),
+        );
+        let some_words = BooleanQuery::new(groups.into_iter().map(|g| (Occur::Should, g)).collect());
+        let some = BooleanQuery::new(
+            std::iter::once((Occur::Must, Box::new(some_words) as Box<dyn Query>)).chain(filter).collect(),
+        );
+
+        let mut hits: Vec<DocAddress> = searcher
+            .search(&every, &TopDocs::with_limit(limit).order_by_score())?
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect();
+        if hits.len() < limit {
+            for (_, a) in searcher.search(&some, &TopDocs::with_limit(limit).order_by_score())? {
+                if hits.len() < limit && !hits.contains(&a) {
+                    hits.push(a);
+                }
+            }
+        }
+
+        let mut snippets = SnippetGenerator::create(&searcher, &some, self.f.text)?;
+        snippets.set_max_num_chars(SNIPPET_CHARS);
+        hits.into_iter()
+            .map(|a| {
+                let doc: TantivyDocument = searcher.doc(a)?;
+                let snippet = snippets.snippet_from_doc(&doc);
+                let (fragment, highlights) = if snippet.fragment().is_empty() {
+                    let text = self.str(&doc, self.f.text);
+                    (text[..transcript::floor_boundary(&text, SNIPPET_CHARS)].to_string(), Vec::new())
+                } else {
+                    (snippet.fragment().to_string(), snippet.highlighted().to_vec())
+                };
+                Ok(Hit {
+                    id: self.str(&doc, self.f.id),
+                    cwd: self.str(&doc, self.f.cwd),
+                    title: self.str(&doc, self.f.title),
+                    ts: self.str(&doc, self.f.ts),
+                    fragment,
+                    highlights,
+                })
+            })
+            .collect()
+    }
+
+    fn word_query(&self, searcher: &Searcher, word: &str) -> Result<Box<dyn Query>> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = expand(searcher, self.f.text, word)?
+            .into_iter()
+            .map(|(term, boost)| (Occur::Should, boosted(term_query(self.f.text, &term), boost)))
+            .collect();
+        clauses.push((Occur::Should, boosted(term_query(self.f.title, word), TITLE_BOOST)));
+        Ok(Box::new(BooleanQuery::new(clauses)))
+    }
+
+    /// The session or subagent whose id starts with `prefix`.
+    pub fn resolve(&self, prefix: &str) -> Result<String> {
+        let mut ids: Vec<String> = self
+            .manifest
+            .files
+            .keys()
+            .filter_map(|p| Path::new(p).file_stem()?.to_str())
+            .filter(|s| s.starts_with(prefix))
+            .map(str::to_string)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        match ids.len() {
+            0 => Err(format!("no session id starts with {prefix:?}").into()),
+            1 => Ok(ids.pop().expect("one id")),
+            n => Err(format!("{n} sessions start with {prefix:?}: {}", ids[..n.min(5)].join(", ")).into()),
+        }
+    }
+
+    pub fn session(&self, id: &str) -> Result<Vec<TurnDoc>> {
+        let searcher = self.searcher()?;
+        let query = TermQuery::new(Term::from_field_text(self.f.session, id), IndexRecordOption::Basic);
+        let mut turns = searcher
+            .search(&query, &TopDocs::with_limit(1_000_000).order_by_score())?
+            .into_iter()
+            .map(|(_, a)| {
+                let doc: TantivyDocument = searcher.doc(a)?;
+                Ok(TurnDoc {
+                    turn: doc.get_first(self.f.turn).and_then(|v| v.as_u64()).unwrap_or_default(),
+                    cwd: self.str(&doc, self.f.cwd),
+                    title: self.str(&doc, self.f.title),
+                    ts: self.str(&doc, self.f.ts),
+                    text: self.str(&doc, self.f.text),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        turns.sort_by_key(|t| t.turn);
+        Ok(turns)
+    }
+
+    fn str(&self, doc: &TantivyDocument, field: Field) -> String {
+        doc.get_first(field).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+    }
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// `.../<session>/subagents/agent-x.jsonl` -> `<session>`
+fn subagent_parent(p: &Path) -> Option<String> {
+    let dir = p.parent()?;
+    (dir.file_name()? == "subagents").then(|| dir.parent()?.file_name()?.to_str().map(str::to_string))?
+}
+
+/// Every `*.jsonl` under `root`, with its (mtime in ns, size).
+fn list_transcripts(root: &Path) -> Result<HashMap<String, (u64, u64)>> {
+    if !root.is_dir() {
+        return Err(format!("no transcripts at {}", root.display()).into());
+    }
+    let mut out = HashMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+                let Ok(meta) = entry.metadata() else { continue };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                out.insert(path.to_string_lossy().into_owned(), (mtime, meta.len()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn words(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    tokenize::tokenize(text, &mut tokens);
+    let mut seen = HashSet::new();
+    tokens.into_iter().map(|t| t.text).filter(|t| seen.insert(t.clone())).collect()
+}
+
+fn words_of(text: Option<&str>) -> Vec<String> {
+    text.map(words).unwrap_or_default()
+}
+
+fn term_query(field: Field, word: &str) -> Box<dyn Query> {
+    Box::new(TermQuery::new(Term::from_field_text(field, word), IndexRecordOption::WithFreqs))
+}
+
+fn boosted(q: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
+    if boost == 1.0 { q } else { Box::new(BoostQuery::new(q, boost)) }
+}
+
+/// The word itself, then the indexed terms it is a prefix of (from 3 letters) or a few edits
+/// away from (1 edit from 4 letters, 2 from 8), best and shortest first.
+fn expand(searcher: &Searcher, field: Field, word: &str) -> Result<Vec<(String, f32)>> {
+    let chars: Vec<char> = word.chars().collect();
+    let prefix = chars.len() >= 3;
+    let max_edits = match chars.len() {
+        0..=3 => 0,
+        4..=7 => 1,
+        _ => 2,
+    };
+    let mut found: HashMap<String, f32> = HashMap::new();
+    if prefix || max_edits > 0 {
+        for segment in searcher.segment_readers() {
+            let inverted = segment.inverted_index(field)?;
+            let mut terms = inverted.terms().stream()?;
+            while terms.advance() {
+                let Ok(term) = std::str::from_utf8(terms.key()) else { continue };
+                if term == word {
+                    continue;
+                }
+                let boost = if prefix && term.starts_with(word) {
+                    PREFIX_BOOST
+                } else if max_edits > 0 && within_edits(term, &chars, max_edits) {
+                    TYPO_BOOST
+                } else {
+                    continue;
+                };
+                let best = found.entry(term.to_string()).or_insert(boost);
+                *best = best.max(boost);
+            }
+        }
+    }
+    let mut out: Vec<(String, f32)> = found.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.len().cmp(&b.0.len())).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(MAX_EXPANSIONS);
+    out.insert(0, (word.to_string(), 1.0));
+    Ok(out)
+}
+
+/// Levenshtein distance of `a` and `b` is at most `max`.
+fn within_edits(a: &str, b: &[char], max: usize) -> bool {
+    // a.len() counts bytes, an upper bound on its chars: cheap rejects before collecting.
+    if a.len() + max < b.len() || a.len() > (b.len() + max) * 4 {
+        return false;
+    }
+    let a: Vec<char> = a.chars().collect();
+    if a.len().abs_diff(b.len()) > max {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + usize::from(ca != cb));
+        }
+        if cur.iter().min().is_some_and(|&m| m > max) {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()] <= max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edits(a: &str, b: &str, max: usize) -> bool {
+        within_edits(a, &b.chars().collect::<Vec<_>>(), max)
+    }
+
+    #[test]
+    fn edit_distance() {
+        assert!(edits("buddy", "budy", 1));
+        assert!(edits("certificate", "certifcate", 1));
+        assert!(!edits("maven", "gradle", 2));
+        assert!(edits("árvíz", "arvíz", 1));
+    }
+
+    #[test]
+    fn indexes_searches_and_resyncs() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("cloogle-test-{}", std::process::id()));
+        let root = tmp.join("projects");
+        let sub = root.join("-w/s1/subagents");
+        fs::create_dir_all(&sub)?;
+        let line = |kind: &str, text: &str| {
+            format!(r#"{{"type":"{kind}","cwd":"/w/my-app","timestamp":"2026-01-01T10:00:00Z","message":{{"content":"{text}"}}}}"#)
+        };
+        fs::write(root.join("-w/s1.jsonl"), format!("{}\n{}\n", line("user", "pre-push fails"), line("assistant", "ByteBuddy does not support Java 25")))?;
+        fs::write(sub.join("agent-a1.jsonl"), line("user", "look for certificates") + "\n")?;
+
+        let mut store = Store::open(&tmp.join("cache"), false)?;
+        assert_eq!(store.sync(&root)?, 2);
+        assert_eq!(store.sync(&root)?, 0);
+
+        let hits = store.search("bytebudy java", None, None, 5)?; // typo
+        assert_eq!(hits[0].id, "s1:0");
+        assert_eq!(store.search("cert", None, None, 5)?[0].title, "subagent of s1"); // prefix
+        assert!(store.search("buddy", Some("other-project"), None, 5)?.is_empty());
+        assert!(store.search("buddy", None, Some("s1"), 5)?.is_empty());
+        assert_eq!(store.resolve("agent")?, "agent-a1");
+
+        // An appended prompt becomes a new turn; a deleted file leaves the index.
+        let mut f = fs::OpenOptions::new().append(true).open(root.join("-w/s1.jsonl"))?;
+        writeln!(f, "{}", line("user", "now the gradle build"))?;
+        fs::remove_file(sub.join("agent-a1.jsonl"))?;
+        assert_eq!(store.sync(&root)?, 1);
+        assert_eq!(store.session("s1")?.len(), 2);
+        assert!(store.search("certificates", None, None, 5)?.is_empty());
+
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,57 @@
+# cloogle
+
+Search engine for your Claude Code sessions. It indexes every transcript under
+`~/.claude/projects` (subagents included) and finds the turn where something was
+solved, typo-tolerant and in milliseconds.
+
+```
+$ cloogle load_config
+ 1. 2026-12-15 09:41  ~/code/my-app  Fix config loading on startup
+    0a1b2c3d-4e5f-6789-abcd-ef0123456789:10
+    the tests read `load_config.yaml` from the current working dir, not the repo root …
+
+$ cloogle show 0a1b2c3d        # list the session's turns, with a resume command
+$ cloogle show 0a1b2c3d:10     # print that turn in full
+```
+
+## Install
+
+```
+cargo install --path .
+```
+
+## Usage
+
+```
+cloogle [search] <query...> [-p <project>] [-n <limit>]
+cloogle show <session>          list a session's turns
+cloogle show <session>:<turn>   print one turn
+cloogle index                   rebuild the index from scratch
+```
+
+- `<session>` is any unique prefix of a session (or subagent) id.
+- `-p my-app` keeps turns whose working directory contains those words.
+- Run inside Claude Code, the current session (`$CLAUDE_CODE_SESSION_ID`) is left out of
+  results, since it would match its own query.
+
+## How it works
+
+- **Unit of search: a turn.** One user prompt and everything until the next one: replies,
+  tool calls (as their inputs) and tool results (first and last 1 KB, where errors are).
+- **Tokenizer for identifiers.** Lowercased runs of letters and digits, also split at
+  camelCase and letter/digit boundaries (`ByteBuddy` → `bytebuddy byte buddy`). Words joined
+  by `_ - .` are also kept whole (`load_config.yaml`, `proj-123`, `1.4.6`), so an exact
+  identifier is one rare, high-scoring term.
+- **Ranking.** [tantivy](https://github.com/quickwit-oss/tantivy) BM25. Each query word also
+  matches its prefix extensions (`cert` → `certificate`) and typos (1 edit from 4 letters,
+  2 from 8), scored lower. Turns matching every word come before turns matching some.
+- **Always fresh.** A manifest records each transcript's mtime and size. Every run
+  re-indexes only what changed, normally just the session in progress.
+
+The index lives in `~/.cache/cloogle` (mode 0700). It holds transcript text, which can
+include secrets, so keep it local. This repo must never contain transcripts or index files;
+tests use synthetic data.
+
+Transcripts are read from `$CLAUDE_CONFIG_DIR/projects` when that is set. Claude Code
+deletes transcripts older than `cleanupPeriodDays` (default 30) from `settings.json`, and the
+index follows. Raise that setting to keep your history searchable.
