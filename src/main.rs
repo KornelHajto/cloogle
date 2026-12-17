@@ -164,8 +164,10 @@ fn cache_dir() -> Result<PathBuf> {
 }
 
 fn home() -> Result<PathBuf> {
-    // Windows has no HOME outside Unix-like shells: the profile directory is USERPROFILE.
-    ["HOME", "USERPROFILE"]
+    // Where Claude Code itself looks: on Windows the profile directory, USERPROFILE, even when
+    // a Unix-like shell sets HOME to something else.
+    let names: &[&str] = if cfg!(windows) { &["USERPROFILE", "HOME"] } else { &["HOME"] };
+    names
         .iter()
         .find_map(|name| env::var_os(name).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
